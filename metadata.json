@@ -1,0 +1,6 @@
+{
+  "name": "Storyboard",
+  "description": "A visual canvas workspace for inspecting simulated workflow steps, pinning localized change notes, and previewing per-card revisions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

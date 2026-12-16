@@ -1,0 +1,96 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-body: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-body);
+    background-color: #0b0e14;
+    color: #e2e8f0;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* React Flow dark workspace customization */
+.react-flow {
+  background-color: #0b0e14;
+}
+
+.react-flow__pane {
+  cursor: grab;
+}
+
+.react-flow__pane:active {
+  cursor: grabbing;
+}
+
+.react-flow__node {
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+
+.react-flow__edge-path {
+  stroke: #334155;
+  stroke-width: 1.75;
+}
+
+.react-flow__controls {
+  background: #131822;
+  border: 1px solid #242c3d;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background: #131822;
+  border-bottom: 1px solid #242c3d;
+  fill: #94a3b8;
+  width: 30px;
+  height: 30px;
+  transition: background-color 150ms ease, fill 150ms ease;
+}
+
+.react-flow__controls-button:hover {
+  background: #1c2433;
+  fill: #f8fafc;
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.react-flow__minimap {
+  background: #111620;
+  border: 1px solid #242c3d;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.react-flow__attribution {
+  display: none;
+}
