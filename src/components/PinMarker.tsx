@@ -1,9 +1,9 @@
 import { useEffect, useRef } from 'react';
 import { Trash2, X } from 'lucide-react';
-import { PinNote } from '../types/storyboard';
+import { CustomPinNote, PinNote } from '../types/storyboard';
 
 interface PinMarkerProps {
-  pin: PinNote;
+  pin: (PinNote | CustomPinNote) & { stepLabel?: string };
   pinNumber: number;
   isOpen: boolean;
   autoFocus: boolean;

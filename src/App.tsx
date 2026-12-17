@@ -13,33 +13,80 @@ import {
   useReactFlow,
   Viewport,
 } from '@xyflow/react';
+import { Plus } from 'lucide-react';
+import { CustomCardNode, CustomFlowNode } from './components/CustomCardNode';
+import { AddCardModal, NewProjectModal } from './components/ProjectModals';
 import { RevisionModal } from './components/RevisionModal';
 import { TopBar } from './components/TopBar';
 import { WorkflowCardNode, WorkflowFlowNode } from './components/WorkflowCardNode';
 import {
   buildCardRevisionBrief,
+  buildCustomCardRevisionBrief,
   CARD_ORDER,
   createInitialBoardState,
+  generateCustomCardSampleRevision,
   generateSampleRevision,
   SAMPLE_OUTPUTS,
 } from './data/demoWorkflow';
-import { BoardState, CardId, PinNote } from './types/storyboard';
-import { clearBoardState, loadBoardState, saveBoardState } from './utils/storage';
+import {
+  BoardMode,
+  BoardState,
+  CardId,
+  CustomCard,
+  CustomPinNote,
+  CustomProjectState,
+  PinNote,
+} from './types/storyboard';
+import {
+  clearBoardState,
+  loadActiveBoardMode,
+  loadBoardState,
+  loadCustomProjectState,
+  saveActiveBoardMode,
+  saveBoardState,
+  saveCustomProjectState,
+} from './utils/storage';
+
+type AnyFlowNode = WorkflowFlowNode | CustomFlowNode;
 
 const nodeTypes: NodeTypes = {
   workflowCard: WorkflowCardNode,
+  customCard: CustomCardNode,
 };
 
 function StoryboardCanvas() {
-  const { fitView } = useReactFlow();
-  const [boardState, setBoardState] = useState<BoardState>(() => loadBoardState());
+  const { fitView, setViewport, screenToFlowPosition } = useReactFlow();
+
+  const [demoBoard, setDemoBoard] = useState<BoardState>(() => loadBoardState());
+  const [customProject, setCustomProject] = useState<CustomProjectState | null>(() =>
+    loadCustomProjectState()
+  );
+  const [activeBoard, setActiveBoard] = useState<BoardMode>(() =>
+    loadActiveBoardMode(loadCustomProjectState() !== null)
+  );
+
   const [openPinId, setOpenPinId] = useState<string | null>(null);
   const [newlyCreatedPinId, setNewlyCreatedPinId] = useState<string | null>(null);
-  const [activeRevisionCardId, setActiveRevisionCardId] = useState<CardId | null>(null);
+  const [activeRevisionCardId, setActiveRevisionCardId] = useState<string | null>(null);
+  const [showNewProjectModal, setShowNewProjectModal] = useState(false);
+  const [showAddCardModal, setShowAddCardModal] = useState(false);
 
-  const initialHasViewportRef = useRef<boolean>(boardState.viewport !== null);
+  const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const initialHasViewportRef = useRef<boolean>(
+    activeBoard === 'project'
+      ? customProject?.viewport !== null
+      : demoBoard.viewport !== null
+  );
   const demoTimersRef = useRef<number[]>([]);
-  const saveTimerRef = useRef<number | null>(null);
+  const saveDemoTimerRef = useRef<number | null>(null);
+  const saveProjectTimerRef = useRef<number | null>(null);
+  const latestDemoRef = useRef<BoardState>(demoBoard);
+  const latestProjectRef = useRef<CustomProjectState | null>(customProject);
+  const latestActiveBoardRef = useRef<BoardMode>(activeBoard);
+
+  latestDemoRef.current = demoBoard;
+  latestProjectRef.current = customProject;
+  latestActiveBoardRef.current = activeBoard;
 
   const clearDemoTimers = useCallback(() => {
     demoTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -47,30 +94,175 @@ function StoryboardCanvas() {
   }, []);
 
   useEffect(() => {
+    const flushState = () => {
+      saveBoardState(latestDemoRef.current);
+      saveCustomProjectState(latestProjectRef.current);
+      saveActiveBoardMode(latestActiveBoardRef.current);
+    };
+    window.addEventListener('beforeunload', flushState);
     return () => {
+      window.removeEventListener('beforeunload', flushState);
       clearDemoTimers();
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-      }
+      if (saveDemoTimerRef.current !== null) window.clearTimeout(saveDemoTimerRef.current);
+      if (saveProjectTimerRef.current !== null) window.clearTimeout(saveProjectTimerRef.current);
+      flushState();
     };
   }, [clearDemoTimers]);
 
-  // Persist board, pins, and revisions cleanly to localStorage
+  // Persist demo board separately
   useEffect(() => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
+    if (saveDemoTimerRef.current !== null) {
+      window.clearTimeout(saveDemoTimerRef.current);
     }
-    saveTimerRef.current = window.setTimeout(() => {
-      saveBoardState(boardState);
-    }, 120);
-  }, [boardState]);
+    saveDemoTimerRef.current = window.setTimeout(() => {
+      saveBoardState(demoBoard);
+    }, 60);
+  }, [demoBoard]);
 
+  // Persist custom project separately
+  useEffect(() => {
+    if (saveProjectTimerRef.current !== null) {
+      window.clearTimeout(saveProjectTimerRef.current);
+    }
+    saveProjectTimerRef.current = window.setTimeout(() => {
+      saveCustomProjectState(customProject);
+    }, 60);
+  }, [customProject]);
+
+  // Persist active board choice
+  useEffect(() => {
+    saveActiveBoardMode(activeBoard);
+  }, [activeBoard]);
+
+  const applyViewportForBoard = useCallback(
+    (mode: BoardMode, targetProject: CustomProjectState | null, targetDemo: BoardState) => {
+      window.requestAnimationFrame(() => {
+        const vp = mode === 'project' ? targetProject?.viewport : targetDemo.viewport;
+        if (vp) {
+          setViewport(vp, { duration: 200 });
+        } else {
+          fitView({ padding: 0.24, maxZoom: 1, duration: 250 });
+        }
+      });
+    },
+    [fitView, setViewport]
+  );
+
+  const handleSwitchBoard = useCallback(
+    (mode: BoardMode) => {
+      if (mode === 'project' && !customProject) return;
+      setOpenPinId(null);
+      setNewlyCreatedPinId(null);
+      setActiveRevisionCardId(null);
+      setActiveBoard(mode);
+      applyViewportForBoard(mode, customProject, demoBoard);
+    },
+    [customProject, demoBoard, applyViewportForBoard]
+  );
+
+  const handleCreateProject = useCallback(
+    (name: string, description: string) => {
+      const nextProject: CustomProjectState = {
+        version: 1,
+        id: `project-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        description,
+        cards: [],
+        pins: [],
+        revisions: {},
+        viewport: { x: 0, y: 0, zoom: 1 },
+        createdAt: Date.now(),
+      };
+      setOpenPinId(null);
+      setNewlyCreatedPinId(null);
+      setActiveRevisionCardId(null);
+      setShowNewProjectModal(false);
+      setCustomProject(nextProject);
+      setActiveBoard('project');
+      saveCustomProjectState(nextProject);
+      saveActiveBoardMode('project');
+      window.requestAnimationFrame(() => {
+        setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 150 });
+      });
+    },
+    [setViewport]
+  );
+
+  const handleAddCustomCard = useCallback(
+    (title: string, body: string) => {
+      if (!customProject) return;
+
+      const count = customProject.cards.length;
+      const container = canvasContainerRef.current;
+      let position = { x: 100 + (count % 3) * 390, y: 110 + Math.floor(count / 3) * 260 };
+
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        const colOffset = (count % 3) - 1;
+        const rowOffset = Math.floor(count / 3) % 2;
+        const screenX = rect.left + rect.width * 0.5 - 178 + colOffset * 48;
+        const screenY = rect.top + rect.height * 0.36 - 80 + rowOffset * 44;
+        const flowPos = screenToFlowPosition({ x: screenX, y: screenY });
+        position = {
+          x: Math.round(flowPos.x),
+          y: Math.round(flowPos.y),
+        };
+      }
+
+      const id = `card-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const now = Date.now();
+      const newCard: CustomCard = {
+        id,
+        order: count + 1,
+        title,
+        body,
+        position,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setCustomProject((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          cards: [...prev.cards, newCard],
+          revisions: {
+            ...prev.revisions,
+            [id]: {
+              cardId: id,
+              brief: '',
+              preview: null,
+              status: 'idle',
+              acceptedCount: 0,
+              lastUpdatedAt: null,
+            },
+          },
+        };
+      });
+      setShowAddCardModal(false);
+    },
+    [customProject, screenToFlowPosition]
+  );
+
+  const handleSaveCustomCard = useCallback((cardId: string, title: string, body: string) => {
+    setCustomProject((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        cards: prev.cards.map((c) =>
+          c.id === cardId ? { ...c, title, body, updatedAt: Date.now() } : c
+        ),
+      };
+    });
+  }, []);
+
+  // Demo run controls (isolated from customProject)
   const handleRunDemo = useCallback(() => {
     clearDemoTimers();
     setOpenPinId(null);
     setActiveRevisionCardId(null);
 
-    setBoardState((prev) => ({
+    setDemoBoard((prev) => ({
       ...prev,
       demoState: 'running',
       cards: {
@@ -100,9 +292,8 @@ function StoryboardCanvas() {
       demoTimersRef.current.push(id);
     };
 
-    // Step 1 finishes, reveals Step 2 (Queued)
     schedule(950, () => {
-      setBoardState((prev) => ({
+      setDemoBoard((prev) => ({
         ...prev,
         cards: {
           ...prev.cards,
@@ -124,9 +315,8 @@ function StoryboardCanvas() {
       });
     });
 
-    // Step 2 starts working
     schedule(1450, () => {
-      setBoardState((prev) => ({
+      setDemoBoard((prev) => ({
         ...prev,
         cards: {
           ...prev.cards,
@@ -138,9 +328,8 @@ function StoryboardCanvas() {
       }));
     });
 
-    // Step 2 finishes, reveals Step 3 (Queued)
     schedule(2650, () => {
-      setBoardState((prev) => ({
+      setDemoBoard((prev) => ({
         ...prev,
         cards: {
           ...prev.cards,
@@ -162,9 +351,8 @@ function StoryboardCanvas() {
       });
     });
 
-    // Step 3 starts working
     schedule(3150, () => {
-      setBoardState((prev) => ({
+      setDemoBoard((prev) => ({
         ...prev,
         cards: {
           ...prev.cards,
@@ -176,9 +364,8 @@ function StoryboardCanvas() {
       }));
     });
 
-    // Step 3 finishes, demo run completes
     schedule(4200, () => {
-      setBoardState((prev) => ({
+      setDemoBoard((prev) => ({
         ...prev,
         demoState: 'completed',
         cards: {
@@ -193,19 +380,20 @@ function StoryboardCanvas() {
     });
   }, [clearDemoTimers, fitView]);
 
-  const handleResetBoard = useCallback(() => {
+  const handleResetDemo = useCallback(() => {
     clearDemoTimers();
     clearBoardState();
     setOpenPinId(null);
     setNewlyCreatedPinId(null);
     setActiveRevisionCardId(null);
-    setBoardState(createInitialBoardState());
+    setDemoBoard(createInitialBoardState());
     window.requestAnimationFrame(() => {
       fitView({ padding: 0.28, maxZoom: 1, duration: 250 });
     });
   }, [clearDemoTimers, fitView]);
 
-  const handleAddPin = useCallback(
+  // Pin handlers for Demo board
+  const handleAddDemoPin = useCallback(
     (
       cardId: CardId,
       xPercent: number,
@@ -224,11 +412,35 @@ function StoryboardCanvas() {
         stepLabel,
         createdAt: Date.now(),
       };
-
-      setBoardState((prev) => ({
+      setDemoBoard((prev) => ({
         ...prev,
         pins: [...prev.pins, newPin],
       }));
+      setNewlyCreatedPinId(id);
+      setOpenPinId(id);
+    },
+    []
+  );
+
+  // Pin handlers for Custom Project board
+  const handleAddCustomPin = useCallback(
+    (cardId: string, xPercent: number, yPercent: number) => {
+      const id = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const newPin: CustomPinNote = {
+        id,
+        cardId,
+        xPercent,
+        yPercent,
+        text: '',
+        createdAt: Date.now(),
+      };
+      setCustomProject((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          pins: [...prev.pins, newPin],
+        };
+      });
       setNewlyCreatedPinId(id);
       setOpenPinId(id);
     },
@@ -240,157 +452,393 @@ function StoryboardCanvas() {
     setOpenPinId((curr) => (curr === pinId ? null : pinId));
   }, []);
 
-  const handleUpdatePinText = useCallback((pinId: string, text: string) => {
-    setBoardState((prev) => ({
-      ...prev,
-      pins: prev.pins.map((pin) => (pin.id === pinId ? { ...pin, text } : pin)),
-    }));
-  }, []);
+  const handleUpdatePinText = useCallback(
+    (pinId: string, text: string) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            pins: prev.pins.map((pin) => (pin.id === pinId ? { ...pin, text } : pin)),
+          };
+        });
+      } else {
+        setDemoBoard((prev) => ({
+          ...prev,
+          pins: prev.pins.map((pin) => (pin.id === pinId ? { ...pin, text } : pin)),
+        }));
+      }
+    },
+    [activeBoard]
+  );
 
-  const handleDeletePin = useCallback((pinId: string) => {
-    setBoardState((prev) => ({
-      ...prev,
-      pins: prev.pins.filter((pin) => pin.id !== pinId),
-    }));
-    setOpenPinId((curr) => (curr === pinId ? null : curr));
-    setNewlyCreatedPinId((curr) => (curr === pinId ? null : curr));
-  }, []);
+  const handleDeletePin = useCallback(
+    (pinId: string) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            pins: prev.pins.filter((pin) => pin.id !== pinId),
+          };
+        });
+      } else {
+        setDemoBoard((prev) => ({
+          ...prev,
+          pins: prev.pins.filter((pin) => pin.id !== pinId),
+        }));
+      }
+      setOpenPinId((curr) => (curr === pinId ? null : curr));
+      setNewlyCreatedPinId((curr) => (curr === pinId ? null : curr));
+    },
+    [activeBoard]
+  );
 
   const handleClosePin = useCallback(() => {
     setOpenPinId(null);
     setNewlyCreatedPinId(null);
   }, []);
 
-  const handleOpenRevision = useCallback((cardId: CardId) => {
-    setOpenPinId(null);
-    setBoardState((prev) => {
-      const card = prev.cards[cardId];
-      const existingRev = prev.revisions[cardId];
-      const isolatedPins = prev.pins.filter((p) => p.cardId === cardId);
+  // Revision handlers (strictly isolated per card on whichever board is active)
+  const handleOpenRevision = useCallback(
+    (cardId: string) => {
+      setOpenPinId(null);
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          const card = prev.cards.find((c) => c.id === cardId);
+          if (!card) return prev;
 
-      // Always construct a fresh brief from ONLY this card's content & pins unless user already has an active previewing/briefing draft
-      const nextBrief =
-        existingRev.status === 'previewing' && existingRev.brief.trim().length > 0
-          ? existingRev.brief
-          : buildCardRevisionBrief(card, isolatedPins);
-
-      return {
-        ...prev,
-        revisions: {
-          ...prev.revisions,
-          [cardId]: {
-            ...existingRev,
-            brief: nextBrief,
-            status: existingRev.preview ? 'previewing' : 'briefing',
-          },
-        },
-      };
-    });
-    setActiveRevisionCardId(cardId);
-  }, []);
-
-  const handleUpdateBrief = useCallback((cardId: CardId, brief: string) => {
-    setBoardState((prev) => ({
-      ...prev,
-      revisions: {
-        ...prev.revisions,
-        [cardId]: {
-          ...prev.revisions[cardId],
-          brief,
-        },
-      },
-    }));
-  }, []);
-
-  const handleRebuildBrief = useCallback((cardId: CardId) => {
-    setBoardState((prev) => {
-      const card = prev.cards[cardId];
-      const isolatedPins = prev.pins.filter((p) => p.cardId === cardId);
-      const rebuilt = buildCardRevisionBrief(card, isolatedPins);
-      return {
-        ...prev,
-        revisions: {
-          ...prev.revisions,
-          [cardId]: {
-            ...prev.revisions[cardId],
-            brief: rebuilt,
-          },
-        },
-      };
-    });
-  }, []);
-
-  const handleGeneratePreview = useCallback((cardId: CardId) => {
-    setBoardState((prev) => {
-      const card = prev.cards[cardId];
-      const isolatedPins = prev.pins.filter((p) => p.cardId === cardId);
-      const rev = prev.revisions[cardId];
-      const preview = generateSampleRevision(card, isolatedPins, rev.brief);
-
-      return {
-        ...prev,
-        revisions: {
-          ...prev.revisions,
-          [cardId]: {
-            ...rev,
-            preview,
-            status: 'previewing',
-            lastUpdatedAt: Date.now(),
-          },
-        },
-      };
-    });
-  }, []);
-
-  const handleAcceptRevision = useCallback((cardId: CardId) => {
-    setBoardState((prev) => {
-      const rev = prev.revisions[cardId];
-      if (!rev.preview) return prev;
-
-      const targetCard = prev.cards[cardId];
-      return {
-        ...prev,
-        cards: {
-          ...prev.cards,
-          [cardId]: {
-            ...targetCard,
-            content: rev.preview,
-          },
-        },
-        revisions: {
-          ...prev.revisions,
-          [cardId]: {
-            ...rev,
+          const existingRev = prev.revisions[cardId] ?? {
+            cardId,
+            brief: '',
             preview: null,
-            status: 'accepted',
-            acceptedCount: rev.acceptedCount + 1,
-            lastUpdatedAt: Date.now(),
+            status: 'idle' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          const isolatedPins = prev.pins.filter((p) => p.cardId === cardId);
+          const nextBrief =
+            existingRev.status === 'previewing' && existingRev.brief.trim().length > 0
+              ? existingRev.brief
+              : buildCustomCardRevisionBrief(card, isolatedPins);
+
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [cardId]: {
+                ...existingRev,
+                brief: nextBrief,
+                status: existingRev.preview ? 'previewing' : 'briefing',
+              },
+            },
+          };
+        });
+      } else {
+        const demoId = cardId as CardId;
+        setDemoBoard((prev) => {
+          const card = prev.cards[demoId];
+          const existingRev = prev.revisions[demoId];
+          const isolatedPins = prev.pins.filter((p) => p.cardId === demoId);
+          const nextBrief =
+            existingRev.status === 'previewing' && existingRev.brief.trim().length > 0
+              ? existingRev.brief
+              : buildCardRevisionBrief(card, isolatedPins);
+
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [demoId]: {
+                ...existingRev,
+                brief: nextBrief,
+                status: existingRev.preview ? 'previewing' : 'briefing',
+              },
+            },
+          };
+        });
+      }
+      setActiveRevisionCardId(cardId);
+    },
+    [activeBoard]
+  );
+
+  const handleUpdateBrief = useCallback(
+    (cardId: string, brief: string) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          const existing = prev.revisions[cardId] ?? {
+            cardId,
+            brief: '',
+            preview: null,
+            status: 'briefing' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [cardId]: { ...existing, brief },
+            },
+          };
+        });
+      } else {
+        const demoId = cardId as CardId;
+        setDemoBoard((prev) => ({
+          ...prev,
+          revisions: {
+            ...prev.revisions,
+            [demoId]: { ...prev.revisions[demoId], brief },
           },
-        },
-      };
-    });
-    setActiveRevisionCardId(null);
-  }, []);
+        }));
+      }
+    },
+    [activeBoard]
+  );
 
-  const handleRejectRevision = useCallback((cardId: CardId) => {
-    setBoardState((prev) => ({
-      ...prev,
-      revisions: {
-        ...prev.revisions,
-        [cardId]: {
-          ...prev.revisions[cardId],
+  const handleRebuildBrief = useCallback(
+    (cardId: string) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          const card = prev.cards.find((c) => c.id === cardId);
+          if (!card) return prev;
+          const isolatedPins = prev.pins.filter((p) => p.cardId === cardId);
+          const rebuilt = buildCustomCardRevisionBrief(card, isolatedPins);
+          const existing = prev.revisions[cardId] ?? {
+            cardId,
+            brief: '',
+            preview: null,
+            status: 'briefing' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [cardId]: { ...existing, brief: rebuilt },
+            },
+          };
+        });
+      } else {
+        const demoId = cardId as CardId;
+        setDemoBoard((prev) => {
+          const card = prev.cards[demoId];
+          const isolatedPins = prev.pins.filter((p) => p.cardId === demoId);
+          const rebuilt = buildCardRevisionBrief(card, isolatedPins);
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [demoId]: { ...prev.revisions[demoId], brief: rebuilt },
+            },
+          };
+        });
+      }
+    },
+    [activeBoard]
+  );
+
+  const handleGeneratePreview = useCallback(
+    (cardId: string) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          const card = prev.cards.find((c) => c.id === cardId);
+          if (!card) return prev;
+          const isolatedPins = prev.pins.filter((p) => p.cardId === cardId);
+          const rev = prev.revisions[cardId] ?? {
+            cardId,
+            brief: buildCustomCardRevisionBrief(card, isolatedPins),
+            preview: null,
+            status: 'idle' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          const preview = generateCustomCardSampleRevision(card, isolatedPins, rev.brief);
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [cardId]: {
+                ...rev,
+                preview,
+                status: 'previewing',
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      } else {
+        const demoId = cardId as CardId;
+        setDemoBoard((prev) => {
+          const card = prev.cards[demoId];
+          const isolatedPins = prev.pins.filter((p) => p.cardId === demoId);
+          const rev = prev.revisions[demoId];
+          const preview = generateSampleRevision(card, isolatedPins, rev.brief);
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [demoId]: {
+                ...rev,
+                preview,
+                status: 'previewing',
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      }
+    },
+    [activeBoard]
+  );
+
+  const handleAcceptRevision = useCallback(
+    (cardId: string) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          const rev = prev.revisions[cardId];
+          if (!rev?.preview) return prev;
+          return {
+            ...prev,
+            cards: prev.cards.map((c) =>
+              c.id === cardId
+                ? {
+                    ...c,
+                    title: rev.preview!.title,
+                    body: rev.preview!.body,
+                    updatedAt: Date.now(),
+                  }
+                : c
+            ),
+            revisions: {
+              ...prev.revisions,
+              [cardId]: {
+                ...rev,
+                preview: null,
+                status: 'accepted',
+                acceptedCount: rev.acceptedCount + 1,
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      } else {
+        const demoId = cardId as CardId;
+        setDemoBoard((prev) => {
+          const rev = prev.revisions[demoId];
+          if (!rev.preview) return prev;
+          const targetCard = prev.cards[demoId];
+          return {
+            ...prev,
+            cards: {
+              ...prev.cards,
+              [demoId]: {
+                ...targetCard,
+                content: rev.preview,
+              },
+            },
+            revisions: {
+              ...prev.revisions,
+              [demoId]: {
+                ...rev,
+                preview: null,
+                status: 'accepted',
+                acceptedCount: rev.acceptedCount + 1,
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      }
+      setActiveRevisionCardId(null);
+    },
+    [activeBoard]
+  );
+
+  const handleRejectRevision = useCallback(
+    (cardId: string) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          const rev = prev.revisions[cardId];
+          if (!rev) return prev;
+          return {
+            ...prev,
+            revisions: {
+              ...prev.revisions,
+              [cardId]: {
+                ...rev,
+                preview: null,
+                status: 'rejected',
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      } else {
+        const demoId = cardId as CardId;
+        setDemoBoard((prev) => ({
+          ...prev,
+          revisions: {
+            ...prev.revisions,
+            [demoId]: {
+              ...prev.revisions[demoId],
+              preview: null,
+              status: 'rejected',
+              lastUpdatedAt: Date.now(),
+            },
+          },
+        }));
+      }
+    },
+    [activeBoard]
+  );
+
+  const nodes: AnyFlowNode[] = useMemo(() => {
+    if (activeBoard === 'project' && customProject) {
+      return customProject.cards.map((card) => {
+        const cardPins = customProject.pins.filter((p) => p.cardId === card.id);
+        const revState = customProject.revisions[card.id] ?? {
+          cardId: card.id,
+          brief: '',
           preview: null,
-          status: 'rejected',
-          lastUpdatedAt: Date.now(),
-        },
-      },
-    }));
-  }, []);
+          status: 'idle' as const,
+          acceptedCount: 0,
+          lastUpdatedAt: null,
+        };
+        return {
+          id: card.id,
+          type: 'customCard',
+          position: card.position,
+          draggable: true,
+          data: {
+            card,
+            pins: cardPins,
+            openPinId,
+            newlyCreatedPinId,
+            revisionState: revState,
+            onAddPin: handleAddCustomPin,
+            onTogglePin: handleTogglePin,
+            onUpdatePinText: handleUpdatePinText,
+            onDeletePin: handleDeletePin,
+            onClosePin: handleClosePin,
+            onSaveCard: handleSaveCustomCard,
+            onOpenRevision: handleOpenRevision,
+          },
+        };
+      });
+    }
 
-  const nodes: WorkflowFlowNode[] = useMemo(() => {
-    return CARD_ORDER.filter((id) => boardState.cards[id].revealed).map((id) => {
-      const card = boardState.cards[id];
-      const cardPins = boardState.pins.filter((pin) => pin.cardId === id);
+    return CARD_ORDER.filter((id) => demoBoard.cards[id].revealed).map((id) => {
+      const card = demoBoard.cards[id];
+      const cardPins = demoBoard.pins.filter((pin) => pin.cardId === id);
       return {
         id,
         type: 'workflowCard',
@@ -401,8 +849,8 @@ function StoryboardCanvas() {
           pins: cardPins,
           openPinId,
           newlyCreatedPinId,
-          revisionState: boardState.revisions[id],
-          onAddPin: handleAddPin,
+          revisionState: demoBoard.revisions[id],
+          onAddPin: handleAddDemoPin,
           onTogglePin: handleTogglePin,
           onUpdatePinText: handleUpdatePinText,
           onDeletePin: handleDeletePin,
@@ -412,23 +860,29 @@ function StoryboardCanvas() {
       };
     });
   }, [
-    boardState.cards,
-    boardState.pins,
-    boardState.revisions,
+    activeBoard,
+    customProject,
+    demoBoard.cards,
+    demoBoard.pins,
+    demoBoard.revisions,
     openPinId,
     newlyCreatedPinId,
-    handleAddPin,
+    handleAddCustomPin,
+    handleAddDemoPin,
     handleTogglePin,
     handleUpdatePinText,
     handleDeletePin,
     handleClosePin,
+    handleSaveCustomCard,
     handleOpenRevision,
   ]);
 
   const edges: Edge[] = useMemo(() => {
+    if (activeBoard === 'project') return [];
+
     const result: Edge[] = [];
-    if (boardState.cards['draft-workflow'].revealed) {
-      const working = boardState.cards['draft-workflow'].status === 'Working';
+    if (demoBoard.cards['draft-workflow'].revealed) {
+      const working = demoBoard.cards['draft-workflow'].status === 'Working';
       result.push({
         id: 'edge-gather-draft',
         source: 'gather-inputs',
@@ -443,8 +897,8 @@ function StoryboardCanvas() {
         },
       });
     }
-    if (boardState.cards['review-draft'].revealed) {
-      const working = boardState.cards['review-draft'].status === 'Working';
+    if (demoBoard.cards['review-draft'].revealed) {
+      const working = demoBoard.cards['review-draft'].status === 'Working';
       result.push({
         id: 'edge-draft-review',
         source: 'draft-workflow',
@@ -460,70 +914,166 @@ function StoryboardCanvas() {
       });
     }
     return result;
-  }, [boardState.cards]);
+  }, [activeBoard, demoBoard.cards]);
 
-  const onNodesChange: OnNodesChange<WorkflowFlowNode> = useCallback((changes) => {
-    setBoardState((prev) => {
-      const currentNodes: WorkflowFlowNode[] = CARD_ORDER.filter(
-        (id) => prev.cards[id].revealed
-      ).map((id) => ({
-        id,
-        type: 'workflowCard',
-        position: prev.cards[id].position,
-        data: {} as WorkflowFlowNode['data'],
-      }));
-
-      const updatedNodes = changes.applyTo(currentNodes);
-      let changed = false;
-      const nextCards = { ...prev.cards };
-
-      for (const node of updatedNodes) {
-        const cardId = node.id as CardId;
-        const oldPos = prev.cards[cardId].position;
-        if (oldPos.x !== node.position.x || oldPos.y !== node.position.y) {
-          nextCards[cardId] = {
-            ...nextCards[cardId],
-            position: { x: node.position.x, y: node.position.y },
-          };
-          changed = true;
-        }
+  const onNodesChange: OnNodesChange<AnyFlowNode> = useCallback(
+    (changes) => {
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          const currentNodes: CustomFlowNode[] = prev.cards.map((card) => ({
+            id: card.id,
+            type: 'customCard',
+            position: card.position,
+            data: {} as CustomFlowNode['data'],
+          }));
+          const updatedNodes = changes.applyTo(currentNodes);
+          const posMap = new Map(updatedNodes.map((n) => [n.id, n.position]));
+          let changed = false;
+          const nextCards = prev.cards.map((card) => {
+            const nextPos = posMap.get(card.id);
+            if (nextPos && (nextPos.x !== card.position.x || nextPos.y !== card.position.y)) {
+              changed = true;
+              return { ...card, position: { x: nextPos.x, y: nextPos.y } };
+            }
+            return card;
+          });
+          return changed ? { ...prev, cards: nextCards } : prev;
+        });
+        return;
       }
 
-      return changed ? { ...prev, cards: nextCards } : prev;
-    });
-  }, []);
+      setDemoBoard((prev) => {
+        const currentNodes: WorkflowFlowNode[] = CARD_ORDER.filter(
+          (id) => prev.cards[id].revealed
+        ).map((id) => ({
+          id,
+          type: 'workflowCard',
+          position: prev.cards[id].position,
+          data: {} as WorkflowFlowNode['data'],
+        }));
 
-  const handleMoveEnd = useCallback((_event: unknown, viewport: Viewport) => {
-    setBoardState((prev) => ({
-      ...prev,
-      viewport: {
+        const updatedNodes = changes.applyTo(currentNodes);
+        let changed = false;
+        const nextCards = { ...prev.cards };
+
+        for (const node of updatedNodes) {
+          const cardId = node.id as CardId;
+          const oldPos = prev.cards[cardId].position;
+          if (oldPos.x !== node.position.x || oldPos.y !== node.position.y) {
+            nextCards[cardId] = {
+              ...nextCards[cardId],
+              position: { x: node.position.x, y: node.position.y },
+            };
+            changed = true;
+          }
+        }
+
+        return changed ? { ...prev, cards: nextCards } : prev;
+      });
+    },
+    [activeBoard]
+  );
+
+  const handleMoveEnd = useCallback(
+    (_event: unknown, viewport: Viewport) => {
+      const rounded = {
         x: Math.round(viewport.x * 100) / 100,
         y: Math.round(viewport.y * 100) / 100,
         zoom: Math.round(viewport.zoom * 1000) / 1000,
-      },
-    }));
-  }, []);
+      };
+      if (activeBoard === 'project') {
+        setCustomProject((prev) => (prev ? { ...prev, viewport: rounded } : prev));
+      } else {
+        setDemoBoard((prev) => ({ ...prev, viewport: rounded }));
+      }
+    },
+    [activeBoard]
+  );
 
   const activeStepLabel = useMemo(() => {
-    const workingCard = CARD_ORDER.map((id) => boardState.cards[id]).find(
+    const workingCard = CARD_ORDER.map((id) => demoBoard.cards[id]).find(
       (c) => c.revealed && c.status === 'Working'
     );
     return workingCard ? workingCard.title : null;
-  }, [boardState.cards]);
+  }, [demoBoard.cards]);
 
-  const activeRevisionCard = activeRevisionCardId ? boardState.cards[activeRevisionCardId] : null;
+  const totalPins =
+    activeBoard === 'project'
+      ? customProject?.pins.length ?? 0
+      : demoBoard.pins.length;
+
+  // Resolve active revision modal target cleanly for either demo or custom board
+  const activeRevisionTarget = useMemo(() => {
+    if (!activeRevisionCardId) return null;
+
+    if (activeBoard === 'project' && customProject) {
+      const card = customProject.cards.find((c) => c.id === activeRevisionCardId);
+      if (!card) return null;
+      const rev = customProject.revisions[card.id] ?? {
+        cardId: card.id,
+        brief: '',
+        preview: null,
+        status: 'idle' as const,
+        acceptedCount: 0,
+        lastUpdatedAt: null,
+      };
+      return {
+        isCustom: true,
+        cardId: card.id,
+        cardOrder: card.order,
+        cardTitle: card.title,
+        originalDemoContent: null,
+        previewDemoContent: null,
+        originalCustomContent: { title: card.title, body: card.body },
+        previewCustomContent: rev.preview,
+        pinCount: customProject.pins.filter((p) => p.cardId === card.id).length,
+        brief: rev.brief,
+        revisionStatus: rev.status,
+      };
+    }
+
+    const demoId = activeRevisionCardId as CardId;
+    const card = demoBoard.cards[demoId];
+    if (!card) return null;
+    const rev = demoBoard.revisions[demoId];
+    return {
+      isCustom: false,
+      cardId: card.id,
+      cardOrder: card.order,
+      cardTitle: card.title,
+      originalDemoContent: card.content,
+      previewDemoContent: rev.preview,
+      originalCustomContent: null,
+      previewCustomContent: null,
+      pinCount: demoBoard.pins.filter((p) => p.cardId === card.id).length,
+      brief: rev.brief,
+      revisionStatus: rev.status,
+    };
+  }, [activeRevisionCardId, activeBoard, customProject, demoBoard]);
+
+  const initialViewport =
+    activeBoard === 'project'
+      ? customProject?.viewport ?? { x: 48, y: 48, zoom: 1 }
+      : demoBoard.viewport ?? { x: 48, y: 48, zoom: 0.95 };
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0E14] text-slate-100 overflow-hidden">
       <TopBar
-        demoState={boardState.demoState}
+        activeBoard={activeBoard}
+        projectName={customProject?.name ?? null}
+        projectCardCount={customProject?.cards.length ?? 0}
+        demoState={demoBoard.demoState}
         activeStepLabel={activeStepLabel}
-        totalPins={boardState.pins.length}
+        totalPins={totalPins}
+        onSwitchBoard={handleSwitchBoard}
+        onOpenNewProject={() => setShowNewProjectModal(true)}
+        onOpenAddCard={() => setShowAddCardModal(true)}
         onRunDemo={handleRunDemo}
-        onResetBoard={handleResetBoard}
+        onResetDemo={handleResetDemo}
       />
 
-      <main className="relative flex-1 min-h-0 w-full">
+      <main ref={canvasContainerRef} className="relative flex-1 min-h-0 w-full">
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -531,8 +1081,8 @@ function StoryboardCanvas() {
           onNodesChange={onNodesChange}
           onPaneClick={handleClosePin}
           onMoveEnd={handleMoveEnd}
-          defaultViewport={boardState.viewport ?? { x: 48, y: 48, zoom: 0.95 }}
-          fitView={!initialHasViewportRef.current}
+          defaultViewport={initialViewport}
+          fitView={!initialHasViewportRef.current && nodes.length > 0}
           fitViewOptions={{ padding: 0.28, maxZoom: 1 }}
           minZoom={0.35}
           maxZoom={1.75}
@@ -546,8 +1096,9 @@ function StoryboardCanvas() {
           <MiniMap
             position="bottom-right"
             nodeColor={(node) => {
+              if (activeBoard === 'project') return '#475569';
               const id = node.id as CardId;
-              const status = boardState.cards[id]?.status;
+              const status = demoBoard.cards[id]?.status;
               if (status === 'Working') return '#38BDF8';
               if (status === 'Done') return '#10B981';
               return '#334155';
@@ -556,8 +1107,8 @@ function StoryboardCanvas() {
           />
         </ReactFlow>
 
-        {/* Quiet canvas helper label when idle before first run */}
-        {boardState.demoState === 'idle' && (
+        {/* Quiet canvas helper label on idle Demo board */}
+        {activeBoard === 'demo' && demoBoard.demoState === 'idle' && (
           <div className="pointer-events-none absolute top-4 left-4 rounded-lg border border-slate-800/90 bg-[#131822]/95 px-3.5 py-2.5 text-xs text-slate-300 shadow-lg max-w-xs">
             <span className="font-semibold text-slate-100">Demo workspace</span>
             <span className="text-slate-500 mx-1.5">·</span>
@@ -567,13 +1118,77 @@ function StoryboardCanvas() {
             </span>
           </div>
         )}
+
+        {/* Quiet project context header on populated Project board */}
+        {activeBoard === 'project' && customProject && customProject.cards.length > 0 && (
+          <div className="pointer-events-none absolute top-4 left-4 rounded-lg border border-slate-800/90 bg-[#131822]/95 px-3.5 py-2.5 text-xs text-slate-300 shadow-lg max-w-sm">
+            <div className="font-semibold text-slate-100">{customProject.name}</div>
+            {customProject.description && (
+              <div className="text-slate-400 mt-0.5 leading-relaxed">
+                {customProject.description}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Empty Project Board callout */}
+        {activeBoard === 'project' && customProject && customProject.cards.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+            <div className="pointer-events-auto w-full max-w-md rounded-xl border border-slate-800 bg-[#131822]/95 p-6 text-center shadow-2xl">
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                {customProject.name}
+              </h2>
+              {customProject.description && (
+                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                  {customProject.description}
+                </p>
+              )}
+              <p className="text-xs text-slate-400 mt-3 leading-relaxed">
+                This board is empty. Add cards with titles and multiline bodies, then pin notes and
+                propose revisions on any card.
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowAddCardModal(true)}
+                className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400 transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Add card</span>
+              </button>
+            </div>
+          </div>
+        )}
       </main>
 
-      {activeRevisionCard && (
+      {showNewProjectModal && (
+        <NewProjectModal
+          hasExistingProject={customProject !== null}
+          existingProjectName={customProject?.name}
+          onCreateProject={handleCreateProject}
+          onClose={() => setShowNewProjectModal(false)}
+        />
+      )}
+
+      {showAddCardModal && (
+        <AddCardModal
+          onAddCard={handleAddCustomCard}
+          onClose={() => setShowAddCardModal(false)}
+        />
+      )}
+
+      {activeRevisionTarget && (
         <RevisionModal
-          card={activeRevisionCard}
-          pinsForThisCard={boardState.pins.filter((p) => p.cardId === activeRevisionCard.id)}
-          revisionState={boardState.revisions[activeRevisionCard.id]}
+          cardId={activeRevisionTarget.cardId}
+          cardOrder={activeRevisionTarget.cardOrder}
+          cardTitle={activeRevisionTarget.cardTitle}
+          isCustomCard={activeRevisionTarget.isCustom}
+          originalDemoContent={activeRevisionTarget.originalDemoContent}
+          previewDemoContent={activeRevisionTarget.previewDemoContent}
+          originalCustomContent={activeRevisionTarget.originalCustomContent}
+          previewCustomContent={activeRevisionTarget.previewCustomContent}
+          pinCount={activeRevisionTarget.pinCount}
+          brief={activeRevisionTarget.brief}
+          revisionStatus={activeRevisionTarget.revisionStatus}
           onUpdateBrief={handleUpdateBrief}
           onRebuildBrief={handleRebuildBrief}
           onGeneratePreview={handleGeneratePreview}

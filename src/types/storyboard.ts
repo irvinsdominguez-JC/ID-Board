@@ -4,6 +4,8 @@ export type CardStatus = 'Queued' | 'Working' | 'Done';
 
 export type DemoRunState = 'idle' | 'running' | 'completed';
 
+export type BoardMode = 'demo' | 'project';
+
 export interface WorkflowStepBox {
   id: string;
   index: number;
@@ -63,4 +65,49 @@ export interface BoardState {
   pins: PinNote[];
   revisions: Record<CardId, CardRevisionState>;
   viewport: BoardViewport | null;
+}
+
+export interface CustomCard {
+  id: string;
+  order: number;
+  title: string;
+  body: string;
+  position: { x: number; y: number };
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomPinNote {
+  id: string;
+  cardId: string;
+  xPercent: number;
+  yPercent: number;
+  text: string;
+  createdAt: number;
+}
+
+export interface CustomCardContent {
+  title: string;
+  body: string;
+}
+
+export interface CustomCardRevisionState {
+  cardId: string;
+  brief: string;
+  preview: CustomCardContent | null;
+  status: RevisionStatus;
+  acceptedCount: number;
+  lastUpdatedAt: number | null;
+}
+
+export interface CustomProjectState {
+  version: number;
+  id: string;
+  name: string;
+  description: string;
+  cards: CustomCard[];
+  pins: CustomPinNote[];
+  revisions: Record<string, CustomCardRevisionState>;
+  viewport: BoardViewport | null;
+  createdAt: number;
 }

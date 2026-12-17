@@ -3,12 +3,17 @@ import {
   CardContent,
   CardId,
   CardRevisionState,
+  CustomCard,
+  CustomCardContent,
+  CustomPinNote,
   PinNote,
   StoryboardCard,
   WorkflowStepBox,
 } from '../types/storyboard';
 
 export const CARD_ORDER: CardId[] = ['gather-inputs', 'draft-workflow', 'review-draft'];
+
+export const BRIEF_SCOPE_LINE = 'Revise only this step. Keep everything else unchanged.';
 
 export const INITIAL_CARD_POSITIONS: Record<CardId, { x: number; y: number }> = {
   'gather-inputs': { x: 60, y: 120 },
@@ -147,7 +152,20 @@ export function createInitialBoardState(): BoardState {
 }
 
 /**
- * Builds a structured, editable revision brief derived strictly from this single card's
+ * Ensures the standalone scope-isolation instruction line is always included in copied briefs,
+ * even if the user edited or deleted it in the brief editor.
+ */
+export function ensureBriefScopeLine(brief: string): string {
+  const normalizedLines = brief.split(/\r?\n/).map((line) => line.trim());
+  if (normalizedLines.includes(BRIEF_SCOPE_LINE)) {
+    return brief;
+  }
+  const trimmed = brief.trimEnd();
+  return trimmed.length > 0 ? `${trimmed}\n\n${BRIEF_SCOPE_LINE}` : BRIEF_SCOPE_LINE;
+}
+
+/**
+ * Builds a structured, editable revision brief derived strictly from this single demo card's
  * own content and its own pinned notes. Never reads any other card.
  */
 export function buildCardRevisionBrief(card: StoryboardCard, pinsForThisCard: PinNote[]): string {
@@ -155,8 +173,10 @@ export function buildCardRevisionBrief(card: StoryboardCard, pinsForThisCard: Pi
   const lines: string[] = [];
 
   lines.push(`Card: ${card.title}`);
+  lines.push(BRIEF_SCOPE_LINE);
 
   if (card.content) {
+    lines.push('');
     lines.push(`Current summary: ${card.content.summary}`);
     if (card.content.workflowSteps && card.content.workflowSteps.length > 0) {
       lines.push('');
@@ -207,7 +227,10 @@ export function buildCardRevisionBrief(card: StoryboardCard, pinsForThisCard: Pi
   return lines.join('\n');
 }
 
-function extractBriefRequests(brief: string, isolatedPins: PinNote[]): string[] {
+function extractBriefRequests(
+  brief: string,
+  pins: Array<{ text: string; stepLabel?: string }>
+): string[] {
   const requests: string[] = [];
 
   const reqMarker = 'Requested change:';
@@ -218,14 +241,34 @@ function extractBriefRequests(brief: string, isolatedPins: PinNote[]): string[] 
       afterMarker
         .split(/\n|;/)
         .map((s) => s.replace(/^[-*\d.)\s]+/, '').trim())
-        .filter((s) => s.length > 0 && !s.startsWith('(No pinned notes'))
+        .filter(
+          (s) =>
+            s.length > 0 &&
+            s !== BRIEF_SCOPE_LINE &&
+            !s.startsWith('(No pinned notes')
+        )
         .forEach((item) => requests.push(item));
     }
+  } else {
+    // If the user completely rewrote the brief without the "Requested change:" header,
+    // gather their edited non-empty lines while ignoring the standalone scope line.
+    brief
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(
+        (s) =>
+          s.length > 0 &&
+          s !== BRIEF_SCOPE_LINE &&
+          !s.startsWith('Card:') &&
+          !s.startsWith('Current ') &&
+          !s.startsWith('Pinned notes')
+      )
+      .forEach((item) => requests.push(item));
   }
 
-  isolatedPins.forEach((pin) => {
+  pins.forEach((pin) => {
     const t = pin.text.trim();
-    if (t && !requests.some((r) => r.toLowerCase().includes(t.toLowerCase()))) {
+    if (t && t !== BRIEF_SCOPE_LINE && !requests.some((r) => r.toLowerCase().includes(t.toLowerCase()))) {
       requests.push(pin.stepLabel ? `${pin.stepLabel}: ${t}` : t);
     }
   });
@@ -234,7 +277,7 @@ function extractBriefRequests(brief: string, isolatedPins: PinNote[]): string[] 
 }
 
 /**
- * Generates a deterministic canned sample revision strictly from the single card's
+ * Generates a deterministic canned sample revision strictly from the single demo card's
  * current content, its own pinned notes, and the user's edited brief.
  */
 export function generateSampleRevision(
@@ -267,7 +310,6 @@ export function generateSampleRevision(
     );
 
     if (!hadStepSpecificPin && updatedSteps.length > 1) {
-      // Apply the top brief adjustment cleanly to the second or primary routing step
       const targetIdx = updatedSteps.length >= 2 ? 1 : 0;
       updatedSteps[targetIdx] = {
         ...updatedSteps[targetIdx],
@@ -319,5 +361,112 @@ export function generateSampleRevision(
       isolatedPins.length > 0 ? 'your pinned feedback on this card' : 'the updated brief'
     }.`,
     bullets: revisedBullets,
+  };
+}
+
+/**
+ * Builds an editable revision brief derived strictly from a single custom card's
+ * title, multiline body, and its own pinned notes.
+ */
+export function buildCustomCardRevisionBrief(
+  card: CustomCard,
+  pinsForThisCard: CustomPinNote[]
+): string {
+  const isolatedPins = pinsForThisCard.filter((pin) => pin.cardId === card.id);
+  const lines: string[] = [];
+
+  lines.push(`Card: ${card.title}`);
+  lines.push(BRIEF_SCOPE_LINE);
+  lines.push('');
+  lines.push('Current body:');
+  lines.push(card.body.trim().length > 0 ? card.body.trim() : '(Empty body)');
+
+  lines.push('');
+  lines.push('Pinned notes on this card:');
+  if (isolatedPins.length === 0) {
+    lines.push('- (No pinned notes yet — type requested changes below)');
+  } else {
+    isolatedPins.forEach((pin, idx) => {
+      const noteText = pin.text.trim() || '(empty note)';
+      lines.push(`${idx + 1}. Pin #${idx + 1}: ${noteText}`);
+    });
+  }
+
+  lines.push('');
+  lines.push('Requested change:');
+  if (isolatedPins.length > 0) {
+    const summarized = isolatedPins
+      .map((p) => p.text.trim())
+      .filter((t) => t.length > 0);
+    lines.push(
+      summarized.length > 0
+        ? summarized.join('; ')
+        : 'Clarify and refine this card based on the pinned notes.'
+    );
+  } else {
+    lines.push('Clarify the next actions and tighten the wording in this card.');
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates a simulated sample revision strictly from the custom card's own title,
+ * multiline body, its own pins, and user edits to its brief. Never uses demo card canned text.
+ */
+export function generateCustomCardSampleRevision(
+  card: CustomCard,
+  pinsForThisCard: CustomPinNote[],
+  editedBrief: string
+): CustomCardContent {
+  const isolatedPins = pinsForThisCard.filter((pin) => pin.cardId === card.id);
+  const requests = extractBriefRequests(editedBrief, isolatedPins);
+
+  const originalLines = card.body
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+
+  const pinNotes = isolatedPins
+    .map((p) => p.text.trim())
+    .filter((t) => t.length > 0 && t !== BRIEF_SCOPE_LINE);
+
+  // Merge user's requested changes from pins & brief edits directly onto their card's content
+  const extraRequests = requests.filter(
+    (req) =>
+      !pinNotes.some((note) => req.toLowerCase() === note.toLowerCase()) &&
+      !originalLines.some((line) => line.toLowerCase() === req.toLowerCase())
+  );
+
+  const allChanges = [...pinNotes, ...extraRequests];
+
+  const revisedLines: string[] = [];
+  if (originalLines.length > 0) {
+    // Preserve the user's card content and refine the leading/relevant line when changes exist
+    originalLines.forEach((line, idx) => {
+      if (idx === originalLines.length - 1 && allChanges.length > 0) {
+        revisedLines.push(line);
+      } else {
+        revisedLines.push(line);
+      }
+    });
+  } else {
+    revisedLines.push(`${card.title} — updated draft`);
+  }
+
+  if (allChanges.length > 0) {
+    revisedLines.push('');
+    revisedLines.push(`Updated for ${card.title}:`);
+    allChanges.forEach((change) => {
+      revisedLines.push(`- ${change}`);
+    });
+  } else {
+    revisedLines.push('');
+    revisedLines.push(`Refined "${card.title}" for clearer owner handoff and next steps.`);
+  }
+
+  return {
+    title: card.title,
+    body: revisedLines.join('\n'),
   };
 }

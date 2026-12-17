@@ -1,26 +1,33 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, Eye, RefreshCw, X } from 'lucide-react';
+import { ensureBriefScopeLine } from '../data/demoWorkflow';
 import {
   CardContent,
-  CardId,
-  CardRevisionState,
-  PinNote,
-  StoryboardCard,
+  CustomCardContent,
+  RevisionStatus,
 } from '../types/storyboard';
 
 interface RevisionModalProps {
-  card: StoryboardCard;
-  pinsForThisCard: PinNote[];
-  revisionState: CardRevisionState;
-  onUpdateBrief: (cardId: CardId, brief: string) => void;
-  onRebuildBrief: (cardId: CardId) => void;
-  onGeneratePreview: (cardId: CardId) => void;
-  onAcceptRevision: (cardId: CardId) => void;
-  onRejectRevision: (cardId: CardId) => void;
+  cardId: string;
+  cardOrder: number;
+  cardTitle: string;
+  isCustomCard: boolean;
+  originalDemoContent: CardContent | null;
+  previewDemoContent: CardContent | null;
+  originalCustomContent: CustomCardContent | null;
+  previewCustomContent: CustomCardContent | null;
+  pinCount: number;
+  brief: string;
+  revisionStatus: RevisionStatus;
+  onUpdateBrief: (cardId: string, brief: string) => void;
+  onRebuildBrief: (cardId: string) => void;
+  onGeneratePreview: (cardId: string) => void;
+  onAcceptRevision: (cardId: string) => void;
+  onRejectRevision: (cardId: string) => void;
   onClose: () => void;
 }
 
-function ContentSnapshot({ content }: { content: CardContent }) {
+function DemoContentSnapshot({ content }: { content: CardContent }) {
   return (
     <div className="space-y-3 text-xs">
       <p className="text-slate-200 leading-relaxed">{content.summary}</p>
@@ -58,10 +65,33 @@ function ContentSnapshot({ content }: { content: CardContent }) {
   );
 }
 
+function CustomContentSnapshot({ content }: { content: CustomCardContent }) {
+  return (
+    <div className="space-y-2.5 text-xs">
+      <div className="font-display text-sm font-semibold text-slate-100">{content.title}</div>
+      {content.body.trim().length > 0 ? (
+        <div className="text-slate-200 leading-relaxed whitespace-pre-wrap break-words">
+          {content.body}
+        </div>
+      ) : (
+        <div className="text-slate-500 italic">(Empty card body)</div>
+      )}
+    </div>
+  );
+}
+
 export function RevisionModal({
-  card,
-  pinsForThisCard,
-  revisionState,
+  cardId,
+  cardOrder,
+  cardTitle,
+  isCustomCard,
+  originalDemoContent,
+  previewDemoContent,
+  originalCustomContent,
+  previewCustomContent,
+  pinCount,
+  brief,
+  revisionStatus,
   onUpdateBrief,
   onRebuildBrief,
   onGeneratePreview,
@@ -82,14 +112,14 @@ export function RevisionModal({
   }, [onClose]);
 
   const handleCopyBrief = async () => {
+    const textToCopy = ensureBriefScopeLine(brief);
     try {
-      await navigator.clipboard.writeText(revisionState.brief);
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Fallback copy via temporary textarea if clipboard permission is restricted
       const el = document.createElement('textarea');
-      el.value = revisionState.brief;
+      el.value = textToCopy;
       el.setAttribute('readonly', '');
       el.style.position = 'absolute';
       el.style.left = '-9999px';
@@ -102,7 +132,11 @@ export function RevisionModal({
     }
   };
 
-  const isolatedPinCount = pinsForThisCard.filter((p) => p.cardId === card.id).length;
+  const hasPreview = isCustomCard
+    ? Boolean(previewCustomContent && originalCustomContent)
+    : Boolean(previewDemoContent && originalDemoContent);
+
+  const orderPrefix = String(cardOrder).padStart(2, '0');
 
   return (
     <div
@@ -120,24 +154,26 @@ export function RevisionModal({
         <div className="px-6 py-4 border-b border-slate-800 flex items-start justify-between gap-4 shrink-0">
           <div>
             <div className="flex items-center gap-2 text-xs text-slate-400 mb-1">
-              <span className="font-mono">0{card.order}. {card.title}</span>
+              <span className="font-mono">
+                {orderPrefix}. {cardTitle}
+              </span>
               <span aria-hidden="true" className="text-slate-600">
                 ·
               </span>
-              <span>Demo revision</span>
+              <span>Simulated revision</span>
               <span aria-hidden="true" className="text-slate-600">
                 ·
               </span>
               <span>
-                {isolatedPinCount} {isolatedPinCount === 1 ? 'pin' : 'pins'} on this card only
+                {pinCount} {pinCount === 1 ? 'pin' : 'pins'} on this card only
               </span>
             </div>
             <h2 id="revision-modal-title" className="font-display text-lg font-semibold text-slate-100">
-              Propose revision for {card.title}
+              Propose revision for {cardTitle}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              This brief and sample preview only use this card&apos;s content and pins. Other cards
-              are never included or changed.
+              This brief and simulated preview only use this card&apos;s content and pins. Other
+              cards are never included or changed.
             </p>
           </div>
 
@@ -164,14 +200,14 @@ export function RevisionModal({
                   Revision brief
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Edit the brief below or copy it directly. Built strictly from {card.title}.
+                  Edit the brief below or copy it directly. Built strictly from {cardTitle}.
                 </p>
               </div>
 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => onRebuildBrief(card.id)}
+                  onClick={() => onRebuildBrief(cardId)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-slate-100 hover:bg-slate-800 rounded-md border border-slate-700/80 transition-colors cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -198,28 +234,28 @@ export function RevisionModal({
 
                 <button
                   type="button"
-                  onClick={() => onGeneratePreview(card.id)}
+                  onClick={() => onGeneratePreview(cardId)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400 rounded-md transition-colors cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>
-                    {revisionState.preview ? 'Update sample revision' : 'Preview sample revision'}
+                    {hasPreview ? 'Update sample revision' : 'Preview sample revision'}
                   </span>
                 </button>
               </div>
             </div>
 
             <textarea
-              aria-label={`Editable revision brief for ${card.title}`}
-              value={revisionState.brief}
-              onChange={(e) => onUpdateBrief(card.id, e.target.value)}
-              rows={7}
+              aria-label={`Editable revision brief for ${cardTitle}`}
+              value={brief}
+              onChange={(e) => onUpdateBrief(cardId, e.target.value)}
+              rows={8}
               className="w-full rounded-lg border border-slate-700/90 bg-[#0B0E14] px-3.5 py-3 font-mono text-xs leading-relaxed text-slate-200 focus:border-sky-400 focus:outline-none"
             />
           </section>
 
-          {/* Side-by-side Original vs Sample Revision Preview */}
-          {revisionState.preview && card.content ? (
+          {/* Side-by-side Original vs Simulated Sample Revision Preview */}
+          {hasPreview ? (
             <section aria-labelledby="comparison-heading" className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3
@@ -242,26 +278,36 @@ export function RevisionModal({
                     </span>
                     <span className="text-[11px] text-slate-400">Current saved card</span>
                   </div>
-                  <ContentSnapshot content={card.content} />
+                  {isCustomCard && originalCustomContent ? (
+                    <CustomContentSnapshot content={originalCustomContent} />
+                  ) : (
+                    originalDemoContent && <DemoContentSnapshot content={originalDemoContent} />
+                  )}
                 </div>
 
-                {/* Sample Revision Preview */}
+                {/* Simulated Sample Revision Preview */}
                 <div className="rounded-lg border border-sky-500/50 bg-[#0E1522] p-4 flex flex-col">
                   <div className="pb-2.5 mb-3 border-b border-slate-800 flex items-center justify-between gap-2">
                     <span className="font-display text-xs font-semibold text-sky-300">
                       Sample revision
                     </span>
                     <span className="text-[11px] text-sky-400 font-medium">
-                      Demo preview · Not applied
+                      Simulated preview · Not applied
                     </span>
                   </div>
-                  <ContentSnapshot content={revisionState.preview} />
+                  {isCustomCard && previewCustomContent ? (
+                    <CustomContentSnapshot content={previewCustomContent} />
+                  ) : (
+                    previewDemoContent && <DemoContentSnapshot content={previewDemoContent} />
+                  )}
                 </div>
               </div>
             </section>
           ) : (
             <div className="rounded-lg border border-dashed border-slate-800 bg-[#0E131D]/60 px-4 py-6 text-center text-xs text-slate-400">
-              Review or edit the brief above, then click <strong className="text-slate-200">Preview sample revision</strong> to compare a sample update beside the original.
+              Review or edit the brief above, then click{' '}
+              <strong className="text-slate-200">Preview sample revision</strong> to compare a
+              simulated update beside the original.
             </div>
           )}
         </div>
@@ -269,26 +315,26 @@ export function RevisionModal({
         {/* Modal Footer */}
         <div className="px-6 py-3.5 border-t border-slate-800 bg-[#0F131C] flex flex-wrap items-center justify-between gap-3 shrink-0">
           <span className="text-xs text-slate-400">
-            {revisionState.status === 'rejected'
+            {revisionStatus === 'rejected'
               ? 'Previous preview rejected — original card kept unchanged.'
-              : revisionState.preview
+              : hasPreview
                 ? 'Nothing is applied until you click Accept.'
                 : 'Changes are saved automatically in your browser.'}
           </span>
 
           <div className="flex items-center gap-2.5">
-            {revisionState.preview ? (
+            {hasPreview ? (
               <>
                 <button
                   type="button"
-                  onClick={() => onRejectRevision(card.id)}
+                  onClick={() => onRejectRevision(cardId)}
                   className="px-4 py-2 text-xs font-medium text-slate-200 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition-colors cursor-pointer"
                 >
                   Reject
                 </button>
                 <button
                   type="button"
-                  onClick={() => onAcceptRevision(card.id)}
+                  onClick={() => onAcceptRevision(cardId)}
                   className="px-4 py-2 text-xs font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-lg transition-colors cursor-pointer"
                 >
                   Accept revision
