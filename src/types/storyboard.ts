@@ -70,12 +70,17 @@ export interface BoardState {
   viewport: BoardViewport | null;
 }
 
+export type CardShape = 'rounded' | 'sharp' | 'soft' | 'leaf';
+
 export interface CustomCard {
   id: string;
   order: number;
   title: string;
   body: string;
   position: { x: number; y: number };
+  width?: number;
+  height?: number | null;
+  shape?: CardShape;
   parentCardId?: string;
   steerPrompt?: string;
   isBranching?: boolean;
@@ -138,6 +143,7 @@ export interface DisplayImageItem {
   mimeType: string;
   objectUrl: string;
   extension: string;
+  blob?: Blob;
 }
 
 export interface CardImageRunView {
@@ -150,8 +156,45 @@ export interface CardImageRunView {
   savedToDb: boolean;
 }
 
+export type ImageHistoryLoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
+
+export interface ProjectImageHistoryState {
+  projectId: string | null;
+  status: ImageHistoryLoadStatus;
+  error: string | null;
+}
+
 export interface CardImageStatus {
   isRunning: boolean;
   error: string | null;
   storageWarning: string | null;
 }
+
+export type ImageAnnotationTool = 'draw' | 'highlight' | 'box';
+
+export interface NormalizedPoint {
+  x: number;
+  y: number;
+}
+
+export interface NormalizedBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ImageAnnotationItem {
+  id: string;
+  tool: ImageAnnotationTool;
+  color: string;
+  points?: NormalizedPoint[];
+  box?: NormalizedBox;
+  note?: string;
+}
+
+export interface ImageMarkupState {
+  annotations: ImageAnnotationItem[];
+  instruction: string;
+}
+

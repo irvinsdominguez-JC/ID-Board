@@ -4,6 +4,7 @@ import {
   BackgroundVariant,
   Controls,
   Edge,
+  EdgeTypes,
   MarkerType,
   MiniMap,
   NodeTypes,
@@ -15,8 +16,9 @@ import {
 } from '@xyflow/react';
 import { Plus } from 'lucide-react';
 import { BottomPromptBar, SelectedSteerTarget } from './components/BottomPromptBar';
-import { CustomCardNode, CustomFlowNode } from './components/CustomCardNode';
+import { CardLayoutUpdate, CustomCardNode, CustomFlowNode } from './components/CustomCardNode';
 import { ImageLightboxModal, ImagePreviewPayload } from './components/ImageLightboxModal';
+import { LabeledBranchEdge } from './components/LabeledBranchEdge';
 import { AddCardModal, NewProjectModal } from './components/ProjectModals';
 import { RevisionModal } from './components/RevisionModal';
 import { TopBar } from './components/TopBar';
@@ -40,26 +42,37 @@ import {
   CustomCard,
   CustomPinNote,
   CustomProjectState,
+  ImageMarkupState,
   ImageRunRecord,
   PinNote,
+  ProjectImageHistoryState,
 } from './types/storyboard';
 import {
   blobToSourceImage,
+  buildCardImageEditPrompt,
   buildCardImagePrompt,
+  buildMarkupSummaryForAI,
   buildSteeredImageEditPrompt,
   generateGeminiCardImage,
+  GeminiImageError,
   getExtensionForMimeType,
+  hasActiveImageMarkup,
+  renderAnnotatedImageToSourceInput,
+  SourceImageInput,
   steerGeminiCard,
+  validateAndEncodeReferenceBlob,
 } from './utils/geminiImage';
-import { getProjectImageRuns, saveImageRun } from './utils/imageDb';
+import { getImageRunRecord, getProjectImageRuns, saveImageRun } from './utils/imageDb';
 import {
   clearBoardState,
   loadActiveBoardMode,
   loadBoardState,
   loadCustomProjectState,
+  loadImageMarkupMap,
   saveActiveBoardMode,
   saveBoardState,
   saveCustomProjectState,
+  saveImageMarkupMap,
 } from './utils/storage';
 
 type AnyFlowNode = WorkflowFlowNode | CustomFlowNode;
@@ -67,6 +80,10 @@ type AnyFlowNode = WorkflowFlowNode | CustomFlowNode;
 const nodeTypes: NodeTypes = {
   workflowCard: WorkflowCardNode,
   customCard: CustomCardNode,
+};
+
+const edgeTypes: EdgeTypes = {
+  labeledBranch: LabeledBranchEdge,
 };
 
 const DEFAULT_IMAGE_STATUS: CardImageStatus = {
@@ -77,6 +94,10 @@ const DEFAULT_IMAGE_STATUS: CardImageStatus = {
 
 function makeRunCompositeKey(projectId: string, cardId: string): string {
   return `${projectId}:${cardId}`;
+}
+
+function makeImageMarkupKey(projectId: string, cardId: string, runId: string): string {
+  return `${projectId}:${cardId}:${runId}`;
 }
 
 function truncateEdgeLabel(text: string, maxLen = 34): string {
@@ -102,12 +123,17 @@ function recordToRunView(
     cardTitleSnapshot: record.cardTitleSnapshot,
     savedToDb,
     images: record.images.map((img) => {
-      const objectUrl = URL.createObjectURL(img.blob);
-      trackUrl(objectUrl);
+      const hasBlob = typeof Blob !== 'undefined' && img?.blob instanceof Blob;
+      const objectUrl = hasBlob ? URL.createObjectURL(img.blob) : '';
+      if (objectUrl) {
+        trackUrl(objectUrl);
+      }
+      const mimeType = img?.mimeType || 'image/png';
       return {
-        mimeType: img.mimeType,
+        mimeType,
         objectUrl,
-        extension: getExtensionForMimeType(img.mimeType),
+        extension: getExtensionForMimeType(mimeType),
+        blob: hasBlob ? img.blob : undefined,
       };
     }),
   };
@@ -127,9 +153,18 @@ function StoryboardCanvas() {
   // Per-(projectId:cardId) image runs & status
   const [imageRunsByKey, setImageRunsByKey] = useState<Record<string, CardImageRunView[]>>({});
   const [imageStatusByKey, setImageStatusByKey] = useState<Record<string, CardImageStatus>>({});
+  const [imageMarkupByKey, setImageMarkupByKey] = useState<Record<string, ImageMarkupState>>(() =>
+    loadImageMarkupMap()
+  );
+  const [imageHistoryState, setImageHistoryState] = useState<ProjectImageHistoryState>(() => ({
+    projectId: customProject?.id ?? null,
+    status: customProject ? 'loading' : 'idle',
+    error: null,
+  }));
 
   const [openPinId, setOpenPinId] = useState<string | null>(null);
   const [newlyCreatedPinId, setNewlyCreatedPinId] = useState<string | null>(null);
+  const [pinningCardId, setPinningCardId] = useState<string | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [isSteering, setIsSteering] = useState(false);
   const [steerError, setSteerError] = useState<string | null>(null);
@@ -139,6 +174,7 @@ function StoryboardCanvas() {
   const [showAddCardModal, setShowAddCardModal] = useState(false);
 
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const nodeMeasuredByIdRef = useRef<Record<string, { width?: number; height?: number }>>({});
   const initialHasViewportRef = useRef<boolean>(
     activeBoard === 'project'
       ? customProject?.viewport !== null
@@ -147,15 +183,22 @@ function StoryboardCanvas() {
   const demoTimersRef = useRef<number[]>([]);
   const saveDemoTimerRef = useRef<number | null>(null);
   const saveProjectTimerRef = useRef<number | null>(null);
+  const saveMarkupTimerRef = useRef<number | null>(null);
   const latestDemoRef = useRef<BoardState>(demoBoard);
   const latestProjectRef = useRef<CustomProjectState | null>(customProject);
   const latestActiveBoardRef = useRef<BoardMode>(activeBoard);
+  const latestImageRunsByKeyRef = useRef<Record<string, CardImageRunView[]>>(imageRunsByKey);
+  const latestImageMarkupByKeyRef = useRef<Record<string, ImageMarkupState>>(imageMarkupByKey);
+  const latestHistoryStateRef = useRef<ProjectImageHistoryState>(imageHistoryState);
   const pendingImageRunsRef = useRef<Set<string>>(new Set());
   const objectUrlsRef = useRef<Set<string>>(new Set());
 
   latestDemoRef.current = demoBoard;
   latestProjectRef.current = customProject;
   latestActiveBoardRef.current = activeBoard;
+  latestImageRunsByKeyRef.current = imageRunsByKey;
+  latestImageMarkupByKeyRef.current = imageMarkupByKey;
+  latestHistoryStateRef.current = imageHistoryState;
 
   const trackObjectUrl = useCallback((url: string) => {
     objectUrlsRef.current.add(url);
@@ -171,6 +214,7 @@ function StoryboardCanvas() {
       saveBoardState(latestDemoRef.current);
       saveCustomProjectState(latestProjectRef.current);
       saveActiveBoardMode(latestActiveBoardRef.current);
+      saveImageMarkupMap(latestImageMarkupByKeyRef.current);
     };
     window.addEventListener('beforeunload', flushState);
     return () => {
@@ -178,18 +222,35 @@ function StoryboardCanvas() {
       clearDemoTimers();
       if (saveDemoTimerRef.current !== null) window.clearTimeout(saveDemoTimerRef.current);
       if (saveProjectTimerRef.current !== null) window.clearTimeout(saveProjectTimerRef.current);
+      if (saveMarkupTimerRef.current !== null) window.clearTimeout(saveMarkupTimerRef.current);
       flushState();
       objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       objectUrlsRef.current.clear();
     };
   }, [clearDemoTimers]);
 
+  useEffect(() => {
+    if (!pinningCardId) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPinningCardId(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pinningCardId]);
+
   // Load saved IndexedDB image runs for the active custom project on mount / project switch
   useEffect(() => {
     const projectId = customProject?.id;
-    if (!projectId) return;
+    if (!projectId) {
+      setImageHistoryState({ projectId: null, status: 'idle', error: null });
+      return;
+    }
 
     let cancelled = false;
+    setImageHistoryState({ projectId, status: 'loading', error: null });
+
     getProjectImageRuns(projectId)
       .then((records) => {
         if (cancelled || latestProjectRef.current?.id !== projectId) return;
@@ -213,9 +274,16 @@ function StoryboardCanvas() {
           }
           return next;
         });
+        setImageHistoryState({ projectId, status: 'loaded', error: null });
       })
       .catch(() => {
-        // Existing projects without IndexedDB or blocked storage still open normally
+        if (cancelled || latestProjectRef.current?.id !== projectId) return;
+        setImageHistoryState({
+          projectId,
+          status: 'error',
+          error:
+            'Could not read saved image history from local storage. Choose Start fresh to generate a new image without a reference.',
+        });
       });
 
     return () => {
@@ -248,6 +316,37 @@ function StoryboardCanvas() {
     saveActiveBoardMode(activeBoard);
   }, [activeBoard]);
 
+  // Persist image markup annotations
+  useEffect(() => {
+    if (saveMarkupTimerRef.current !== null) {
+      window.clearTimeout(saveMarkupTimerRef.current);
+    }
+    saveMarkupTimerRef.current = window.setTimeout(() => {
+      saveImageMarkupMap(imageMarkupByKey);
+    }, 80);
+  }, [imageMarkupByKey]);
+
+  const handleChangeImageMarkup = useCallback(
+    (cardId: string, runId: string, next: ImageMarkupState) => {
+      const project = latestProjectRef.current;
+      if (!project) return;
+      const markupKey = makeImageMarkupKey(project.id, cardId, runId);
+      setImageMarkupByKey((prev) => {
+        if (!hasActiveImageMarkup(next)) {
+          if (!(markupKey in prev)) return prev;
+          const updated = { ...prev };
+          delete updated[markupKey];
+          return updated;
+        }
+        return {
+          ...prev,
+          [markupKey]: next,
+        };
+      });
+    },
+    []
+  );
+
   const applyViewportForBoard = useCallback(
     (mode: BoardMode, targetProject: CustomProjectState | null, targetDemo: BoardState) => {
       window.requestAnimationFrame(() => {
@@ -267,6 +366,7 @@ function StoryboardCanvas() {
       if (mode === 'project' && !customProject) return;
       setOpenPinId(null);
       setNewlyCreatedPinId(null);
+      setPinningCardId(null);
       setSelectedCardId(null);
       setSteerError(null);
       setActiveRevisionCardId(null);
@@ -292,6 +392,7 @@ function StoryboardCanvas() {
       };
       setOpenPinId(null);
       setNewlyCreatedPinId(null);
+      setPinningCardId(null);
       setSelectedCardId(null);
       setSteerError(null);
       setActiveRevisionCardId(null);
@@ -366,13 +467,21 @@ function StoryboardCanvas() {
   );
 
   const handleSaveCustomCard = useCallback(
-    (cardId: string, title: string, body: string) => {
+    (cardId: string, title: string, body: string, layout?: CardLayoutUpdate) => {
+      const applyUpdates = (c: CustomCard): CustomCard => ({
+        ...c,
+        title,
+        body,
+        width: layout?.width ?? c.width,
+        height: layout && 'height' in layout ? layout.height : c.height,
+        shape: layout?.shape ?? c.shape,
+        updatedAt: Date.now(),
+      });
+
       if (activeBoard === 'demo') {
         setDemoBoard((prev) => ({
           ...prev,
-          branches: (prev.branches ?? []).map((c) =>
-            c.id === cardId ? { ...c, title, body, updatedAt: Date.now() } : c
-          ),
+          branches: (prev.branches ?? []).map((c) => (c.id === cardId ? applyUpdates(c) : c)),
         }));
         return;
       }
@@ -381,9 +490,7 @@ function StoryboardCanvas() {
         if (!prev) return prev;
         return {
           ...prev,
-          cards: prev.cards.map((c) =>
-            c.id === cardId ? { ...c, title, body, updatedAt: Date.now() } : c
-          ),
+          cards: prev.cards.map((c) => (c.id === cardId ? applyUpdates(c) : c)),
         };
       });
     },
@@ -391,13 +498,20 @@ function StoryboardCanvas() {
   );
 
   // Real Gemini 3.1 Flash Lite Image generation per custom card (never runs on load/edit/save/reload)
-  const handleRunCardImage = useCallback(
-    async (cardId: string) => {
+  const executeCardImageRun = useCallback(
+    async (
+      cardId: string,
+      mode: 'edit' | 'fresh' = 'edit',
+      options?: {
+        targetRunId?: string;
+        overrideMarkup?: ImageMarkupState;
+      }
+    ): Promise<ImagePreviewPayload | null> => {
       const project = latestProjectRef.current;
-      if (!project) return;
+      if (!project) return null;
 
       const card = project.cards.find((c) => c.id === cardId);
-      if (!card) return;
+      if (!card) return null;
 
       const targetProjectId = project.id;
       const targetCardId = card.id;
@@ -405,13 +519,58 @@ function StoryboardCanvas() {
 
       // Guard against repeat clicks while a run on this card is pending
       if (pendingImageRunsRef.current.has(runKey)) {
-        return;
+        return null;
       }
 
-      // Snapshot ONLY this card's saved title, body, and non-empty pins
-      const isolatedPins = project.pins.filter((p) => p.cardId === targetCardId);
-      const promptSnapshot = buildCardImagePrompt(card, isolatedPins);
-      const cardTitleSnapshot = card.title;
+      // Never decide there is no reference before history finishes loading
+      const histState = latestHistoryStateRef.current;
+      const isHistoryStillLoading =
+        histState.projectId !== targetProjectId ||
+        histState.status === 'loading' ||
+        histState.status === 'idle';
+      if (isHistoryStillLoading && !options?.targetRunId) {
+        return null;
+      }
+
+      // Never silently switch an edit to a fresh run if history failed to load
+      if (mode === 'edit' && histState.status === 'error' && !options?.targetRunId) {
+        setImageStatusByKey((prev) => ({
+          ...prev,
+          [runKey]: {
+            isRunning: false,
+            error:
+              histState.error ||
+              'Could not read saved image history from local storage. Choose Start fresh to generate a new image without a reference.',
+            storageWarning: prev[runKey]?.storageWarning ?? null,
+          },
+        }));
+        return null;
+      }
+
+      // Snapshot ONLY this card's saved title, body, non-empty pins, mode, and reference at click time
+      const cardSnapshot: CustomCard = { ...card };
+      const isolatedPins = project.pins
+        .filter((p) => p.cardId === targetCardId)
+        .map((p) => ({ ...p }));
+      const cardTitleSnapshot = cardSnapshot.title;
+      const runsForCard = latestImageRunsByKeyRef.current[runKey] ?? [];
+      const referenceRunSnapshot = options?.targetRunId
+        ? runsForCard.find((r) => r.id === options.targetRunId && r.images.length > 0) ?? null
+        : runsForCard.find((r) => r.savedToDb && r.images.length > 0) ?? null;
+
+      if (mode === 'edit' && !referenceRunSnapshot) {
+        setImageStatusByKey((prev) => ({
+          ...prev,
+          [runKey]: {
+            isRunning: false,
+            error:
+              'No saved reference image was found for this card. Choose Start fresh to generate a new image.',
+            storageWarning: prev[runKey]?.storageWarning ?? null,
+          },
+        }));
+        return null;
+      }
+
       const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
       pendingImageRunsRef.current.add(runKey);
@@ -424,8 +583,71 @@ function StoryboardCanvas() {
         },
       }));
 
+      let tempGuideObjectUrl: string | null = null;
       try {
-        const images = await generateGeminiCardImage(promptSnapshot);
+        let promptSnapshot: string;
+        let sourceImage: SourceImageInput | undefined;
+        let annotationImage: SourceImageInput | undefined;
+
+        if (mode === 'edit' && referenceRunSnapshot) {
+          let refBlob: Blob | undefined;
+          let refMimeType: string | undefined;
+
+          if (referenceRunSnapshot.savedToDb) {
+            let storedRecord: ImageRunRecord | null = null;
+            try {
+              storedRecord = await getImageRunRecord(
+                targetProjectId,
+                targetCardId,
+                referenceRunSnapshot.id
+              );
+            } catch {
+              throw new GeminiImageError(
+                'Saved reference image could not be read from local storage. Choose Start fresh to generate a new image.'
+              );
+            }
+
+            const refItem = storedRecord?.images?.[0];
+            refBlob = refItem?.blob;
+            refMimeType = refItem?.mimeType;
+          } else {
+            const memItem = referenceRunSnapshot.images[0];
+            refBlob = memItem?.blob;
+            refMimeType = memItem?.mimeType;
+          }
+
+          if (!refBlob) {
+            throw new GeminiImageError(
+              'Saved reference image is missing or unreadable in local storage. Choose Start fresh to generate a new image.'
+            );
+          }
+
+          sourceImage = await validateAndEncodeReferenceBlob(refBlob, refMimeType);
+
+          const markupKey = makeImageMarkupKey(
+            targetProjectId,
+            targetCardId,
+            referenceRunSnapshot.id
+          );
+          const rawMarkup = options?.overrideMarkup ?? latestImageMarkupByKeyRef.current[markupKey];
+          const activeMarkup = hasActiveImageMarkup(rawMarkup) ? rawMarkup : null;
+
+          if (activeMarkup && activeMarkup.annotations.length > 0) {
+            tempGuideObjectUrl = URL.createObjectURL(refBlob);
+            annotationImage = await renderAnnotatedImageToSourceInput(
+              tempGuideObjectUrl,
+              activeMarkup.annotations
+            );
+          }
+
+          promptSnapshot = buildCardImageEditPrompt(cardSnapshot, isolatedPins, activeMarkup);
+        } else {
+          promptSnapshot = buildCardImagePrompt(cardSnapshot, isolatedPins);
+          sourceImage = undefined;
+          annotationImage = undefined;
+        }
+
+        const images = await generateGeminiCardImage(promptSnapshot, sourceImage, annotationImage);
 
         const record: ImageRunRecord = {
           id: runId,
@@ -467,14 +689,35 @@ function StoryboardCanvas() {
               storageWarning,
             },
           }));
-        } else {
-          setImageStatusByKey((prev) => ({
-            ...prev,
-            [runKey]: {
-              ...DEFAULT_IMAGE_STATUS,
-            },
-          }));
+          const firstImg = runView.images[0];
+          if (firstImg?.objectUrl) {
+            const slug = cardTitleSnapshot
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 32);
+            return {
+              imageUrl: firstImg.objectUrl,
+              mimeType: firstImg.mimeType,
+              cardTitle: cardTitleSnapshot,
+              createdAt: runView.createdAt,
+              downloadFilename: `${slug || 'concept'}-${runView.id.slice(-6)}.${firstImg.extension}`,
+              runLabel: 'Latest run',
+              cardId: targetCardId,
+              runId: runView.id,
+              canAnnotate: true,
+            };
+          }
+          return null;
         }
+
+        setImageStatusByKey((prev) => ({
+          ...prev,
+          [runKey]: {
+            ...DEFAULT_IMAGE_STATUS,
+          },
+        }));
+        return null;
       } catch (err) {
         const message =
           err instanceof Error
@@ -488,11 +731,35 @@ function StoryboardCanvas() {
             storageWarning: prev[runKey]?.storageWarning ?? null,
           },
         }));
+        return null;
       } finally {
+        if (tempGuideObjectUrl) {
+          URL.revokeObjectURL(tempGuideObjectUrl);
+        }
         pendingImageRunsRef.current.delete(runKey);
       }
     },
     [trackObjectUrl]
+  );
+
+  const handleRunCardImage = useCallback(
+    (cardId: string, mode: 'edit' | 'fresh' = 'edit') => {
+      void executeCardImageRun(cardId, mode);
+    },
+    [executeCardImageRun]
+  );
+
+  const handleApplyLightboxMarkupEdit = useCallback(
+    async (cardId: string, runId: string, markup: ImageMarkupState) => {
+      const nextPreview = await executeCardImageRun(cardId, 'edit', {
+        targetRunId: runId,
+        overrideMarkup: markup,
+      });
+      if (nextPreview) {
+        setActiveLightboxImage(nextPreview);
+      }
+    },
+    [executeCardImageRun]
   );
 
   const handleSteerSelectedCard = useCallback(
@@ -572,14 +839,16 @@ function StoryboardCanvas() {
           },
         }));
         setSelectedCardId(branchId);
-        window.requestAnimationFrame(() => {
-          fitView({
-            nodes: [{ id: selectedCardId }, { id: branchId }],
-            padding: 0.24,
-            maxZoom: 1,
-            duration: 350,
+        window.setTimeout(() => {
+          window.requestAnimationFrame(() => {
+            fitView({
+              nodes: [{ id: selectedCardId }, { id: branchId }],
+              padding: 0.24,
+              maxZoom: 1,
+              duration: 350,
+            });
           });
-        });
+        }, 40);
         return;
       }
 
@@ -600,6 +869,15 @@ function StoryboardCanvas() {
       const parentRunKey = makeRunCompositeKey(targetProjectId, parentCardId);
       const parentLatestRun = (imageRunsByKey[parentRunKey] ?? [])[0];
       const parentLatestImage = parentLatestRun?.images?.[0] ?? null;
+      const parentMarkup = parentLatestRun
+        ? latestImageMarkupByKeyRef.current[
+            makeImageMarkupKey(targetProjectId, parentCardId, parentLatestRun.id)
+          ]
+        : undefined;
+      const activeParentMarkup = hasActiveImageMarkup(parentMarkup) ? parentMarkup : null;
+      const parentMarkupSummary = activeParentMarkup
+        ? buildMarkupSummaryForAI(activeParentMarkup.annotations, activeParentMarkup.instruction)
+        : undefined;
 
       const siblingCount = project.cards.filter((c) => c.parentCardId === parentCardId).length;
       const branchId = `card-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -644,14 +922,16 @@ function StoryboardCanvas() {
       });
       setSelectedCardId(branchId);
 
-      window.requestAnimationFrame(() => {
-        fitView({
-          nodes: [{ id: parentCardId }, { id: branchId }],
-          padding: 0.24,
-          maxZoom: 1,
-          duration: 350,
+      window.setTimeout(() => {
+        window.requestAnimationFrame(() => {
+          fitView({
+            nodes: [{ id: parentCardId }, { id: branchId }],
+            padding: 0.24,
+            maxZoom: 1,
+            duration: 350,
+          });
         });
-      });
+      }, 40);
 
       let revisedTitle = pendingBranchCard.title;
       let revisedBody = parentCard.body;
@@ -662,6 +942,7 @@ function StoryboardCanvas() {
           body: parentCard.body,
           pins: nonEmptyPinNotes,
           steerPrompt: cleanedPrompt,
+          imageMarkupSummary: parentMarkupSummary,
         });
         revisedTitle = steered.title;
         revisedBody = steered.body;
@@ -728,14 +1009,26 @@ function StoryboardCanvas() {
           const blobRes = await window.fetch(parentLatestImage.objectUrl);
           const sourceBlob = await blobRes.blob();
           const sourceImage = await blobToSourceImage(sourceBlob);
+          let annotationImage: SourceImageInput | undefined;
+          if (activeParentMarkup && activeParentMarkup.annotations.length > 0) {
+            annotationImage = await renderAnnotatedImageToSourceInput(
+              parentLatestImage.objectUrl,
+              activeParentMarkup.annotations
+            );
+          }
           const editPrompt = buildSteeredImageEditPrompt(
             cleanedPrompt,
             revisedTitle,
             revisedBody,
-            parentPins
+            parentPins,
+            activeParentMarkup
           );
 
-          const editedImages = await generateGeminiCardImage(editPrompt, sourceImage);
+          const editedImages = await generateGeminiCardImage(
+            editPrompt,
+            sourceImage,
+            annotationImage
+          );
           const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const record: ImageRunRecord = {
             id: runId,
@@ -802,6 +1095,7 @@ function StoryboardCanvas() {
   const handleRunDemo = useCallback(() => {
     clearDemoTimers();
     setOpenPinId(null);
+    setPinningCardId(null);
     setActiveRevisionCardId(null);
 
     setDemoBoard((prev) => ({
@@ -927,6 +1221,7 @@ function StoryboardCanvas() {
     clearBoardState();
     setOpenPinId(null);
     setNewlyCreatedPinId(null);
+    setPinningCardId(null);
     setSelectedCardId(null);
     setSteerError(null);
     setActiveRevisionCardId(null);
@@ -935,6 +1230,13 @@ function StoryboardCanvas() {
       fitView({ padding: 0.28, maxZoom: 1, duration: 250 });
     });
   }, [clearDemoTimers, fitView]);
+
+  const handleTogglePinMode = useCallback((cardId: string) => {
+    setOpenPinId(null);
+    setNewlyCreatedPinId(null);
+    setPinningCardId((curr) => (curr === cardId ? null : cardId));
+    setSelectedCardId(cardId);
+  }, []);
 
   // Pin handlers for Demo board
   const handleAddDemoPin = useCallback(
@@ -960,6 +1262,7 @@ function StoryboardCanvas() {
         ...prev,
         pins: [...prev.pins, newPin],
       }));
+      setPinningCardId(null);
       setNewlyCreatedPinId(id);
       setOpenPinId(id);
     },
@@ -992,6 +1295,7 @@ function StoryboardCanvas() {
           };
         });
       }
+      setPinningCardId(null);
       setNewlyCreatedPinId(id);
       setOpenPinId(id);
     },
@@ -999,6 +1303,7 @@ function StoryboardCanvas() {
   );
 
   const handleTogglePin = useCallback((pinId: string) => {
+    setPinningCardId(null);
     setNewlyCreatedPinId(null);
     setOpenPinId((curr) => (curr === pinId ? null : pinId));
   }, []);
@@ -1057,6 +1362,7 @@ function StoryboardCanvas() {
   // Revision handlers (strictly isolated per card on whichever board is active)
   const handleOpenRevision = useCallback(
     (cardId: string) => {
+      setPinningCardId(null);
       setOpenPinId(null);
       if (activeBoard === 'project') {
         setCustomProject((prev) => {
@@ -1497,6 +1803,19 @@ function StoryboardCanvas() {
     [activeBoard]
   );
 
+  const isHistoryLoadingForActiveProject = Boolean(
+    customProject &&
+      (imageHistoryState.projectId !== customProject.id ||
+        imageHistoryState.status === 'loading' ||
+        imageHistoryState.status === 'idle')
+  );
+  const historyErrorForActiveProject =
+    customProject &&
+    imageHistoryState.projectId === customProject.id &&
+    imageHistoryState.status === 'error'
+      ? imageHistoryState.error
+      : null;
+
   const nodes: AnyFlowNode[] = useMemo(() => {
     if (activeBoard === 'project' && customProject) {
       return customProject.cards.map((card) => {
@@ -1512,12 +1831,24 @@ function StoryboardCanvas() {
         const runKey = makeRunCompositeKey(customProject.id, card.id);
         const imageRuns = imageRunsByKey[runKey] ?? [];
         const imageStatus = imageStatusByKey[runKey] ?? DEFAULT_IMAGE_STATUS;
+        const markupByRunId: Record<string, ImageMarkupState> = {};
+        for (const run of imageRuns) {
+          const m = imageMarkupByKey[makeImageMarkupKey(customProject.id, card.id, run.id)];
+          if (m) {
+            markupByRunId[run.id] = m;
+          }
+        }
+
+        const isHighlighted =
+          card.id === selectedCardId || Boolean(card.isBranching || imageStatus.isRunning);
 
         return {
           id: card.id,
           type: 'customCard',
           position: card.position,
+          measured: nodeMeasuredByIdRef.current[card.id],
           selected: card.id === selectedCardId,
+          zIndex: isHighlighted ? 1000 : undefined,
           draggable: true,
           data: {
             card,
@@ -1527,8 +1858,13 @@ function StoryboardCanvas() {
             revisionState: revState,
             imageRuns,
             imageStatus,
+            markupByRunId,
             allowRunImage: true,
+            isHistoryLoading: isHistoryLoadingForActiveProject,
+            historyError: historyErrorForActiveProject,
+            isPinning: pinningCardId === card.id,
             onSelectCard: setSelectedCardId,
+            onTogglePinMode: handleTogglePinMode,
             onAddPin: handleAddCustomPin,
             onTogglePin: handleTogglePin,
             onUpdatePinText: handleUpdatePinText,
@@ -1548,11 +1884,14 @@ function StoryboardCanvas() {
     ).map((id) => {
       const card = demoBoard.cards[id];
       const cardPins = demoBoard.pins.filter((pin) => pin.cardId === id);
+      const isHighlighted = id === selectedCardId || card.status === 'Working';
       return {
         id,
         type: 'workflowCard',
         position: card.position,
+        measured: nodeMeasuredByIdRef.current[id],
         selected: id === selectedCardId,
+        zIndex: isHighlighted ? 1000 : undefined,
         draggable: true,
         data: {
           card,
@@ -1560,7 +1899,9 @@ function StoryboardCanvas() {
           openPinId,
           newlyCreatedPinId,
           revisionState: demoBoard.revisions[id],
+          isPinning: pinningCardId === id,
           onSelectCard: setSelectedCardId,
+          onTogglePinMode: handleTogglePinMode,
           onAddPin: handleAddDemoPin,
           onTogglePin: handleTogglePin,
           onUpdatePinText: handleUpdatePinText,
@@ -1585,7 +1926,9 @@ function StoryboardCanvas() {
         id: card.id,
         type: 'customCard',
         position: card.position,
+        measured: nodeMeasuredByIdRef.current[card.id],
         selected: card.id === selectedCardId,
+        zIndex: card.id === selectedCardId ? 1000 : undefined,
         draggable: true,
         data: {
           card,
@@ -1596,7 +1939,9 @@ function StoryboardCanvas() {
           imageRuns: [],
           imageStatus: DEFAULT_IMAGE_STATUS,
           allowRunImage: false,
+          isPinning: pinningCardId === card.id,
           onSelectCard: setSelectedCardId,
+          onTogglePinMode: handleTogglePinMode,
           onAddPin: handleAddCustomPin,
           onTogglePin: handleTogglePin,
           onUpdatePinText: handleUpdatePinText,
@@ -1622,9 +1967,14 @@ function StoryboardCanvas() {
     demoBoard.branchRevisions,
     imageRunsByKey,
     imageStatusByKey,
+    imageMarkupByKey,
+    isHistoryLoadingForActiveProject,
+    historyErrorForActiveProject,
     selectedCardId,
     openPinId,
     newlyCreatedPinId,
+    pinningCardId,
+    handleTogglePinMode,
     handleAddCustomPin,
     handleAddDemoPin,
     handleTogglePin,
@@ -1647,18 +1997,13 @@ function StoryboardCanvas() {
           const isActive = Boolean(card.isBranching || imageStatusByKey[runKey]?.isRunning);
           return {
             id: `edge-${card.parentCardId}-${card.id}`,
+            type: 'labeledBranch',
             source: card.parentCardId!,
             target: card.id,
             animated: isActive,
-            label: card.steerPrompt ? truncateEdgeLabel(card.steerPrompt) : undefined,
-            labelStyle: {
-              fill: '#94A3B8',
-              fontSize: 11,
-              fontFamily: 'JetBrains Mono, monospace',
+            data: {
+              labelText: card.steerPrompt ? truncateEdgeLabel(card.steerPrompt) : undefined,
             },
-            labelBgStyle: { fill: '#0F131C', fillOpacity: 0.92 },
-            labelBgPadding: [6, 3] as [number, number],
-            labelBgBorderRadius: 4,
             style: { stroke: isActive ? '#38BDF8' : '#475569', strokeWidth: 1.75 },
             markerEnd: {
               type: MarkerType.ArrowClosed,
@@ -1675,6 +2020,7 @@ function StoryboardCanvas() {
       const working = demoBoard.cards['draft-workflow'].status === 'Working';
       result.push({
         id: 'edge-gather-draft',
+        type: 'labeledBranch',
         source: 'gather-inputs',
         target: 'draft-workflow',
         animated: working,
@@ -1691,6 +2037,7 @@ function StoryboardCanvas() {
       const working = demoBoard.cards['review-draft'].status === 'Working';
       result.push({
         id: 'edge-draft-review',
+        type: 'labeledBranch',
         source: 'draft-workflow',
         target: 'review-draft',
         animated: working,
@@ -1708,18 +2055,13 @@ function StoryboardCanvas() {
       if (!branch.parentCardId) continue;
       result.push({
         id: `edge-${branch.parentCardId}-${branch.id}`,
+        type: 'labeledBranch',
         source: branch.parentCardId,
         target: branch.id,
         animated: false,
-        label: branch.steerPrompt ? truncateEdgeLabel(branch.steerPrompt) : undefined,
-        labelStyle: {
-          fill: '#94A3B8',
-          fontSize: 11,
-          fontFamily: 'JetBrains Mono, monospace',
+        data: {
+          labelText: branch.steerPrompt ? truncateEdgeLabel(branch.steerPrompt) : undefined,
         },
-        labelBgStyle: { fill: '#0F131C', fillOpacity: 0.92 },
-        labelBgPadding: [6, 3] as [number, number],
-        labelBgBorderRadius: 4,
         style: { stroke: '#475569', strokeWidth: 1.75 },
         markerEnd: {
           type: MarkerType.ArrowClosed,
@@ -1734,6 +2076,22 @@ function StoryboardCanvas() {
 
   const onNodesChange: OnNodesChange<AnyFlowNode> = useCallback(
     (changes) => {
+      let hasPositionChange = false;
+      for (const change of changes) {
+        if (change.type === 'dimensions' && change.dimensions) {
+          nodeMeasuredByIdRef.current[change.id] = {
+            width: change.dimensions.width,
+            height: change.dimensions.height,
+          };
+        } else if (change.type === 'position') {
+          hasPositionChange = true;
+        }
+      }
+
+      if (!hasPositionChange) {
+        return;
+      }
+
       if (activeBoard === 'project') {
         setCustomProject((prev) => {
           if (!prev) return prev;
@@ -1954,32 +2312,26 @@ function StoryboardCanvas() {
 
   const handlePaneClick = useCallback(() => {
     handleClosePin();
+    setPinningCardId(null);
     setSelectedCardId(null);
   }, [handleClosePin]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0E14] text-slate-100 overflow-hidden">
-      <TopBar
-        activeBoard={activeBoard}
-        projectName={customProject?.name ?? null}
-        projectCardCount={customProject?.cards.length ?? 0}
-        demoState={demoBoard.demoState}
-        activeStepLabel={activeStepLabel}
-        totalPins={totalPins}
-        onSwitchBoard={handleSwitchBoard}
-        onOpenNewProject={() => setShowNewProjectModal(true)}
-        onOpenAddCard={() => setShowAddCardModal(true)}
-        onRunDemo={handleRunDemo}
-        onResetDemo={handleResetDemo}
-      />
-
       <main ref={canvasContainerRef} className="relative flex-1 min-h-0 w-full">
         <ReactFlow
           nodes={nodes}
           edges={edges}
           nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
           onNodesChange={onNodesChange}
-          onNodeClick={(_event, node) => setSelectedCardId(node.id)}
+          onNodeClick={(_event, node) => {
+            setSelectedCardId(node.id);
+            if (pinningCardId && pinningCardId !== node.id) {
+              setPinningCardId(null);
+            }
+          }}
+          onNodeDragStart={(_event, node) => setSelectedCardId(node.id)}
           onPaneClick={handlePaneClick}
           onMoveEnd={handleMoveEnd}
           defaultViewport={initialViewport}
@@ -2008,29 +2360,38 @@ function StoryboardCanvas() {
           />
         </ReactFlow>
 
+        <TopBar
+          activeBoard={activeBoard}
+          projectName={customProject?.name ?? null}
+          demoState={demoBoard.demoState}
+          onSwitchBoard={handleSwitchBoard}
+          onOpenNewProject={() => setShowNewProjectModal(true)}
+          onOpenAddCard={() => setShowAddCardModal(true)}
+          onRunDemo={handleRunDemo}
+          onResetDemo={handleResetDemo}
+        />
+
         {/* Quiet canvas helper label on idle Demo board */}
         {activeBoard === 'demo' && demoBoard.demoState === 'idle' && (
-          <div className="pointer-events-none absolute top-4 left-4 rounded-lg border border-slate-800/90 bg-[#131822]/95 px-3.5 py-2.5 text-xs text-slate-300 shadow-lg max-w-xs">
+          <div className="pointer-events-none absolute top-16 left-4 rounded-lg border border-slate-800/90 bg-[#131822]/95 px-3.5 py-2.5 text-xs text-slate-300 shadow-lg max-w-xs">
             <span className="font-semibold text-slate-100">Demo workspace</span>
             <span className="text-slate-500 mx-1.5">·</span>
             <span>
               Click <strong className="text-sky-400 font-semibold">Run demo</strong> to simulate
-              the 3-step plan, drag cards anywhere, or click a card spot to pin a note.
+              the 3-step plan, drag cards anywhere, or click Pin on a card to leave a note.
             </span>
           </div>
         )}
 
-        {/* Quiet project context header on populated Project board */}
-        {activeBoard === 'project' && customProject && customProject.cards.length > 0 && (
-          <div className="pointer-events-none absolute top-4 left-4 rounded-lg border border-slate-800/90 bg-[#131822]/95 px-3.5 py-2.5 text-xs text-slate-300 shadow-lg max-w-sm">
-            <div className="font-semibold text-slate-100">{customProject.name}</div>
-            {customProject.description && (
-              <div className="text-slate-400 mt-0.5 leading-relaxed">
-                {customProject.description}
-              </div>
-            )}
-          </div>
-        )}
+        {/* Quiet project description context on populated Project board */}
+        {activeBoard === 'project' &&
+          customProject &&
+          customProject.cards.length > 0 &&
+          customProject.description && (
+            <div className="pointer-events-none absolute top-16 left-4 rounded-lg border border-slate-800/90 bg-[#131822]/95 px-3.5 py-2 text-xs text-slate-400 shadow-lg max-w-sm leading-relaxed">
+              {customProject.description}
+            </div>
+          )}
 
         {/* Empty Project Board callout */}
         {activeBoard === 'project' && customProject && customProject.cards.length === 0 && (
@@ -2046,7 +2407,7 @@ function StoryboardCanvas() {
               )}
               <p className="text-xs text-slate-400 mt-3 leading-relaxed">
                 This board is empty. Add cards with titles and multiline bodies, then pin notes,
-                generate 2D concept images, or propose revisions on any card.
+                generate 2D concept images, or steer directions from the prompt bar below.
               </p>
               <button
                 type="button"
@@ -2113,6 +2474,37 @@ function StoryboardCanvas() {
       {activeLightboxImage && (
         <ImageLightboxModal
           preview={activeLightboxImage}
+          markup={
+            activeBoard === 'project' &&
+            customProject &&
+            activeLightboxImage.cardId &&
+            activeLightboxImage.runId
+              ? imageMarkupByKey[
+                  makeImageMarkupKey(
+                    customProject.id,
+                    activeLightboxImage.cardId,
+                    activeLightboxImage.runId
+                  )
+                ]
+              : undefined
+          }
+          isApplying={Boolean(
+            activeBoard === 'project' &&
+              customProject &&
+              activeLightboxImage.cardId &&
+              imageStatusByKey[makeRunCompositeKey(customProject.id, activeLightboxImage.cardId)]
+                ?.isRunning
+          )}
+          applyError={
+            activeBoard === 'project' &&
+            customProject &&
+            activeLightboxImage.cardId
+              ? imageStatusByKey[makeRunCompositeKey(customProject.id, activeLightboxImage.cardId)]
+                  ?.error ?? null
+              : null
+          }
+          onChangeMarkup={handleChangeImageMarkup}
+          onApplyMarkupEdit={handleApplyLightboxMarkupEdit}
           onClose={() => setActiveLightboxImage(null)}
         />
       )}

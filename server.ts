@@ -96,6 +96,10 @@ async function startServer() {
     const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
     const steerPrompt =
       typeof req.body?.steerPrompt === 'string' ? req.body.steerPrompt.trim() : '';
+    const imageMarkupSummary =
+      typeof req.body?.imageMarkupSummary === 'string'
+        ? req.body.imageMarkupSummary.trim().slice(0, 4000)
+        : '';
     const rawPins: unknown[] = Array.isArray(req.body?.pins) ? req.body.pins : [];
     const pins: string[] = rawPins
       .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
@@ -128,6 +132,9 @@ async function startServer() {
       promptSections.push(
         `Pinned Notes on Original Card:\n${pins.map((p, idx) => `${idx + 1}. ${p}`).join('\n')}`
       );
+    }
+    if (imageMarkupSummary) {
+      promptSections.push(`Visual Markup on Original Image:\n${imageMarkupSummary}`);
     }
     promptSections.push(`User Steering Direction:\n${steerPrompt}`);
 
@@ -196,29 +203,54 @@ async function startServer() {
       return;
     }
 
-    if (prompt.length > 16000) {
+    if (prompt.length > 20000) {
       res.status(400).json({ error: 'Prompt is too long.' });
       return;
     }
 
-    const rawSource = req.body?.sourceImage as
-      | { mimeType?: unknown; data?: unknown }
-      | undefined
-      | null;
-    let validSourceImage: { mimeType: string; data: string } | null = null;
-
-    if (rawSource && typeof rawSource === 'object') {
-      const rawMime =
-        typeof rawSource.mimeType === 'string' ? rawSource.mimeType.toLowerCase().trim() : '';
+    const parseImagePayload = (
+      raw: unknown,
+      errorMessage: string
+    ): { mimeType: string; data: string } | null => {
+      if (!raw || typeof raw !== 'object') return null;
+      const obj = raw as { mimeType?: unknown; data?: unknown };
+      const rawMime = typeof obj.mimeType === 'string' ? obj.mimeType.toLowerCase().trim() : '';
       const normalizedMime = SUPPORTED_RASTER_MIME_TYPES[rawMime];
-      const base64Data =
-        typeof rawSource.data === 'string' ? rawSource.data.replace(/\s+/g, '') : '';
-
+      const base64Data = typeof obj.data === 'string' ? obj.data.replace(/\s+/g, '') : '';
       if (!normalizedMime || !base64Data) {
-        res.status(400).json({ error: 'Invalid source image format for editing.' });
-        return;
+        throw new Error(errorMessage);
       }
-      validSourceImage = { mimeType: normalizedMime, data: base64Data };
+      return { mimeType: normalizedMime, data: base64Data };
+    };
+
+    let validSourceImage: { mimeType: string; data: string } | null = null;
+    let validAnnotationImage: { mimeType: string; data: string } | null = null;
+
+    try {
+      if (req.body?.sourceImage !== undefined && req.body?.sourceImage !== null) {
+        validSourceImage = parseImagePayload(
+          req.body.sourceImage,
+          'Invalid source image format for editing.'
+        );
+      }
+      if (req.body?.annotationImage !== undefined && req.body?.annotationImage !== null) {
+        validAnnotationImage = parseImagePayload(
+          req.body.annotationImage,
+          'Invalid annotated markup image format for editing.'
+        );
+      }
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid image input format for editing.',
+      });
+      return;
+    }
+
+    if (validAnnotationImage && !validSourceImage) {
+      res.status(400).json({
+        error: 'A clean source image is required when sending an annotated markup guide.',
+      });
+      return;
     }
 
     const ai = createGeminiClient();
@@ -237,6 +269,15 @@ async function startServer() {
               mime_type: validSourceImage.mimeType,
               data: validSourceImage.data,
             },
+            ...(validAnnotationImage
+              ? [
+                  {
+                    type: 'image' as const,
+                    mime_type: validAnnotationImage.mimeType,
+                    data: validAnnotationImage.data,
+                  },
+                ]
+              : []),
             {
               type: 'text' as const,
               text: prompt,

@@ -3,14 +3,37 @@ import {
   BoardMode,
   BoardState,
   CardId,
+  CardShape,
   CustomProjectState,
+  ImageAnnotationItem,
+  ImageMarkupState,
 } from '../types/storyboard';
 
 const STORAGE_KEY = 'storyboard-workspace-v1';
 const PROJECT_STORAGE_KEY = 'storyboard-custom-project-v1';
 const ACTIVE_BOARD_KEY = 'storyboard-active-board-v1';
+const IMAGE_MARKUP_STORAGE_KEY = 'storyboard-image-markup-v1';
 
 const VALID_CARD_IDS: CardId[] = ['gather-inputs', 'draft-workflow', 'review-draft'];
+const VALID_CARD_SHAPES: CardShape[] = ['rounded', 'sharp', 'soft', 'leaf'];
+
+function sanitizeCardWidth(val: unknown): number | undefined {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+  return Math.min(720, Math.max(260, Math.round(val)));
+}
+
+function sanitizeCardHeight(val: unknown): number | null | undefined {
+  if (val === null) return null;
+  if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+  return Math.min(960, Math.max(220, Math.round(val)));
+}
+
+function sanitizeCardShape(val: unknown): CardShape | undefined {
+  if (typeof val === 'string' && (VALID_CARD_SHAPES as string[]).includes(val)) {
+    return val as CardShape;
+  }
+  return undefined;
+}
 
 export function loadBoardState(): BoardState {
   const fallback = createInitialBoardState();
@@ -87,7 +110,13 @@ export function loadBoardState(): BoardState {
               typeof c.position.x === 'number' &&
               typeof c.position.y === 'number'
           )
-          .map((c) => ({ ...c, isBranching: false }))
+          .map((c) => ({
+            ...c,
+            width: sanitizeCardWidth(c.width),
+            height: sanitizeCardHeight(c.height),
+            shape: sanitizeCardShape(c.shape),
+            isBranching: false,
+          }))
       : [];
 
     const validBranchIds = new Set(branches.map((c) => c.id));
@@ -186,6 +215,9 @@ export function loadCustomProjectState(): CustomProjectState | null {
           )
           .map((c) => ({
             ...c,
+            width: sanitizeCardWidth(c.width),
+            height: sanitizeCardHeight(c.height),
+            shape: sanitizeCardShape(c.shape),
             isBranching: false,
           }))
       : [];
@@ -278,3 +310,92 @@ export function saveActiveBoardMode(mode: BoardMode): void {
     // Ignore storage restriction errors silently
   }
 }
+
+function sanitizeAnnotations(raw: unknown): ImageAnnotationItem[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: ImageAnnotationItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Partial<ImageAnnotationItem>;
+    if (
+      typeof candidate.id !== 'string' ||
+      (candidate.tool !== 'draw' && candidate.tool !== 'highlight' && candidate.tool !== 'box') ||
+      typeof candidate.color !== 'string'
+    ) {
+      continue;
+    }
+
+    if (candidate.tool === 'box') {
+      const b = candidate.box;
+      if (
+        !b ||
+        typeof b.x !== 'number' ||
+        typeof b.y !== 'number' ||
+        typeof b.width !== 'number' ||
+        typeof b.height !== 'number'
+      ) {
+        continue;
+      }
+      valid.push({
+        id: candidate.id,
+        tool: 'box',
+        color: candidate.color,
+        box: { x: b.x, y: b.y, width: b.width, height: b.height },
+        note: typeof candidate.note === 'string' ? candidate.note : undefined,
+      });
+    } else {
+      const pts = Array.isArray(candidate.points)
+        ? candidate.points.filter(
+            (pt) => pt && typeof pt.x === 'number' && typeof pt.y === 'number'
+          )
+        : [];
+      if (pts.length === 0) continue;
+      valid.push({
+        id: candidate.id,
+        tool: candidate.tool,
+        color: candidate.color,
+        points: pts.map((pt) => ({ x: pt.x, y: pt.y })),
+        note: typeof candidate.note === 'string' ? candidate.note : undefined,
+      });
+    }
+  }
+  return valid;
+}
+
+export function loadImageMarkupMap(): Record<string, ImageMarkupState> {
+  try {
+    const raw = window.localStorage.getItem(IMAGE_MARKUP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const result: Record<string, ImageMarkupState> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!val || typeof val !== 'object') continue;
+      const entry = val as Partial<ImageMarkupState>;
+      const annotations = sanitizeAnnotations(entry.annotations);
+      const instruction = typeof entry.instruction === 'string' ? entry.instruction : '';
+      if (annotations.length > 0 || instruction.trim().length > 0) {
+        result[key] = { annotations, instruction };
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function saveImageMarkupMap(map: Record<string, ImageMarkupState>): void {
+  try {
+    const compact: Record<string, ImageMarkupState> = {};
+    for (const [key, val] of Object.entries(map)) {
+      if (val && (val.annotations.length > 0 || val.instruction.trim().length > 0)) {
+        compact[key] = val;
+      }
+    }
+    window.localStorage.setItem(IMAGE_MARKUP_STORAGE_KEY, JSON.stringify(compact));
+  } catch {
+    // Ignore storage restriction errors silently
+  }
+}
+

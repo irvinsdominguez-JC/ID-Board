@@ -67,3 +67,25 @@ export async function getProjectImageRuns(projectId: string): Promise<ImageRunRe
     db.close();
   }
 }
+
+export async function getImageRunRecord(
+  projectId: string,
+  cardId: string,
+  runId: string
+): Promise<ImageRunRecord | null> {
+  const db = await openImageDb();
+  try {
+    return await new Promise<ImageRunRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get([projectId, cardId, runId]);
+
+      req.onsuccess = () => {
+        resolve((req.result as ImageRunRecord | undefined) ?? null);
+      };
+      req.onerror = () => reject(req.error ?? new Error('Failed to read saved reference image.'));
+    });
+  } finally {
+    db.close();
+  }
+}

@@ -4,7 +4,6 @@ import {
   ArrowDown,
   CheckCircle2,
   Clock,
-  FileEdit,
   Loader2,
   MapPin,
 } from 'lucide-react';
@@ -23,6 +22,7 @@ export interface WorkflowNodeData extends Record<string, unknown> {
   openPinId: string | null;
   newlyCreatedPinId: string | null;
   revisionState: CardRevisionState;
+  isPinning?: boolean;
   onAddPin: (
     cardId: CardId,
     xPercent: number,
@@ -30,6 +30,7 @@ export interface WorkflowNodeData extends Record<string, unknown> {
     stepId?: string,
     stepLabel?: string
   ) => void;
+  onTogglePinMode?: (cardId: string) => void;
   onTogglePin: (pinId: string) => void;
   onUpdatePinText: (pinId: string, text: string) => void;
   onDeletePin: (pinId: string) => void;
@@ -72,12 +73,13 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
     openPinId,
     newlyCreatedPinId,
     revisionState,
+    isPinning = false,
     onAddPin,
+    onTogglePinMode,
     onTogglePin,
     onUpdatePinText,
     onDeletePin,
     onClosePin,
-    onOpenRevision,
     onSelectCard,
   } = data;
 
@@ -85,14 +87,14 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !isPinning) return;
     const target = e.target as HTMLElement;
     if (target.closest('.no-pin-drop')) return;
     pointerStartRef.current = { x: e.clientX, y: e.clientY };
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || !pointerStartRef.current) return;
+    if (e.button !== 0 || !isPinning || !pointerStartRef.current) return;
     const start = pointerStartRef.current;
     pointerStartRef.current = null;
 
@@ -134,10 +136,12 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
   return (
     <div
       ref={cardSurfaceRef}
-      onPointerDownCapture={() => onSelectCard(card.id)}
+      onClickCapture={() => onSelectCard(card.id)}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
-      className={`relative ${cardWidthClass} rounded-xl border ${borderClass} bg-[#131822] text-slate-100 shadow-xl transition-colors duration-150 select-none`}
+      className={`relative ${cardWidthClass} rounded-xl border ${
+        isPinning ? 'border-amber-400/80 ring-1 ring-amber-400/40' : borderClass
+      } bg-[#131822] text-slate-100 shadow-xl transition-colors duration-150 select-none`}
     >
       {/* React Flow connection handles */}
       {card.order > 1 && (
@@ -145,19 +149,19 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
           type="target"
           position={Position.Left}
           isConnectable={false}
-          className="!w-2.5 !h-2.5 !bg-slate-600 !border-2 !border-[#0B0E14]"
+          className="!w-2.5 !h-2.5 !opacity-0 !pointer-events-none"
         />
       )}
       <Handle
         type="source"
         position={Position.Right}
         isConnectable={false}
-        className="!w-2.5 !h-2.5 !bg-slate-600 !border-2 !border-[#0B0E14]"
+        className="!w-2.5 !h-2.5 !opacity-0 !pointer-events-none"
       />
 
       {/* Card Header */}
       <div className="px-4 pt-4 pb-3 border-b border-slate-800/90 flex items-start justify-between gap-3">
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 text-xs text-slate-400 mb-1">
             <span className="font-mono text-slate-400">0{card.order}.</span>
             <span aria-hidden="true" className="text-slate-600">
@@ -180,14 +184,49 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">{card.subtitle}</p>
         </div>
+
+        <button
+          type="button"
+          aria-pressed={isPinning}
+          title={
+            isPinning
+              ? 'Click an area on this card to place a pin, or click again to cancel'
+              : 'Click to place a pin note on this card'
+          }
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onTogglePinMode?.(card.id);
+          }}
+          className={`no-pin-drop nodrag nopan inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+            isPinning
+              ? 'border-amber-400/70 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+              : 'border-slate-700/80 bg-[#1A2130] text-slate-300 hover:border-amber-400/70 hover:text-amber-200'
+          }`}
+        >
+          <MapPin className="w-3 h-3 text-amber-400 shrink-0" aria-hidden="true" />
+          <span>
+            {isPinning
+              ? 'Placing pin'
+              : pins.length === 0
+                ? 'Pin'
+                : `Pin (${pins.length})`}
+          </span>
+        </button>
       </div>
 
       {/* Card Body */}
-      <div className="px-4 py-3.5 cursor-crosshair">
+      <div className={`px-4 py-3.5 ${isPinning ? 'cursor-crosshair' : 'cursor-pointer'}`}>
+        {isPinning && (
+          <div className="mb-2.5 text-[11px] font-medium text-amber-300">
+            Click anywhere on this card area to leave a pin note.
+          </div>
+        )}
         {card.status === 'Queued' && (
           <div className="py-5 text-xs text-slate-400 leading-relaxed">
-            Waiting for the demo run to reach this step. You can still click anywhere on this card
-            to pin a note.
+            Waiting for the demo run to reach this step. You can still click Pin above, then click
+            this card to leave a note.
           </div>
         )}
 
@@ -209,7 +248,9 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
             {card.content.workflowSteps && card.content.workflowSteps.length > 0 && (
               <div className="pt-1">
                 <div className="text-[11px] font-medium text-slate-400 mb-2">
-                  Workflow steps — click any box to pin a note
+                  {isPinning
+                    ? 'Workflow steps — click any box to drop your pin'
+                    : 'Workflow steps — click Pin above, then pick any box'}
                 </div>
                 <div className="flex flex-col items-stretch">
                   {card.content.workflowSteps.map((step, idx) => (
@@ -217,7 +258,9 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
                       <div
                         data-step-id={step.id}
                         data-step-label={`${step.index}. ${step.label}`}
-                        className="w-full rounded-lg border border-slate-700/80 bg-[#0E131D] hover:border-amber-400/60 px-3 py-2 transition-colors"
+                        className={`w-full rounded-lg border border-slate-700/80 bg-[#0E131D] px-3 py-2 transition-colors ${
+                          isPinning ? 'hover:border-amber-400/60' : ''
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-slate-100">
@@ -257,36 +300,6 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
               </ul>
             )}
           </div>
-        )}
-      </div>
-
-      {/* Card Footer */}
-      <div className="no-pin-drop px-4 py-3 border-t border-slate-800/90 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-          <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-          <span className="font-mono">
-            {pins.length === 0
-              ? 'Click card to pin'
-              : `${pins.length} ${pins.length === 1 ? 'pin' : 'pins'}`}
-          </span>
-        </div>
-
-        {card.status === 'Done' && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenRevision(card.id);
-            }}
-            className="no-pin-drop inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#1A2130] text-slate-100 hover:border-sky-400/70 hover:text-sky-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-          >
-            <FileEdit className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>
-              {revisionState.status === 'previewing'
-                ? 'Review proposed revision'
-                : 'Propose revision'}
-            </span>
-          </button>
         )}
       </div>
 
