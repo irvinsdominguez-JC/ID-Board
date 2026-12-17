@@ -1,4 +1,4 @@
-import { FolderPlus, KeyRound, Play, Plus, RotateCcw } from 'lucide-react';
+import { FolderPlus, Play, Plus, RotateCcw } from 'lucide-react';
 import { BoardMode, DemoRunState } from '../types/storyboard';
 
 interface TopBarProps {
@@ -8,11 +8,9 @@ interface TopBarProps {
   demoState: DemoRunState;
   activeStepLabel: string | null;
   totalPins: number;
-  hasApiKey: boolean;
   onSwitchBoard: (mode: BoardMode) => void;
   onOpenNewProject: () => void;
   onOpenAddCard: () => void;
-  onOpenSettings: () => void;
   onRunDemo: () => void;
   onResetDemo: () => void;
 }
@@ -24,11 +22,9 @@ export function TopBar({
   demoState,
   activeStepLabel,
   totalPins,
-  hasApiKey,
   onSwitchBoard,
   onOpenNewProject,
   onOpenAddCard,
-  onOpenSettings,
   onRunDemo,
   onResetDemo,
 }: TopBarProps) {
@@ -107,20 +103,8 @@ export function TopBar({
         )}
       </div>
 
-      {/* Zone 3: Settings, Project & Board Actions */}
+      {/* Zone 3: Project & Board Actions */}
       <div className="flex items-center gap-2.5 shrink-0">
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 hover:text-white bg-slate-800/80 hover:bg-slate-800 rounded-lg border border-slate-700/80 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer"
-        >
-          <KeyRound
-            className={`w-3.5 h-3.5 ${hasApiKey ? 'text-emerald-400' : 'text-slate-400'}`}
-            aria-hidden="true"
-          />
-          <span>Settings</span>
-        </button>
-
         <button
           type="button"
           onClick={onOpenNewProject}

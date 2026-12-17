@@ -1,8 +1,5 @@
 import { CustomCard, CustomPinNote, StoredImageBlob } from '../types/storyboard';
 
-export const GEMINI_IMAGE_MODEL = 'gemini-3.1-flash-lite-image';
-export const GEMINI_IMAGE_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent`;
-
 const SUPPORTED_RASTER_MIME_TYPES: Record<string, string> = {
   'image/png': 'image/png',
   'image/jpeg': 'image/jpeg',
@@ -10,38 +7,25 @@ const SUPPORTED_RASTER_MIME_TYPES: Record<string, string> = {
   'image/webp': 'image/webp',
 };
 
-const REQUEST_TIMEOUT_MS = 45000;
+const REQUEST_TIMEOUT_MS = 60000;
 
-interface GeminiInlineData {
-  mimeType?: string;
-  mime_type?: string;
-  data?: string;
+interface ServerImageResponse {
+  images?: Array<{
+    mimeType?: string;
+    data?: string;
+  }>;
+  error?: string;
 }
 
-interface GeminiPart {
-  thought?: boolean;
-  text?: string;
-  inlineData?: GeminiInlineData;
-  inline_data?: GeminiInlineData;
+interface ServerSteerResponse {
+  title?: string;
+  body?: string;
+  error?: string;
 }
 
-interface GeminiCandidate {
-  finishReason?: string;
-  content?: {
-    parts?: GeminiPart[];
-  };
-}
-
-interface GeminiGenerateContentResponse {
-  candidates?: GeminiCandidate[];
-  promptFeedback?: {
-    blockReason?: string;
-  };
-  error?: {
-    code?: number;
-    status?: string;
-    message?: string;
-  };
+export interface SourceImageInput {
+  mimeType: string;
+  data: string;
 }
 
 export class GeminiImageError extends Error {
@@ -90,6 +74,56 @@ export function buildCardImagePrompt(
   return sections.join('\n');
 }
 
+export function buildSteeredImageEditPrompt(
+  steerPrompt: string,
+  revisedTitle: string,
+  revisedBody: string,
+  pinsForParentCard: CustomPinNote[]
+): string {
+  const nonEmptyPins = pinsForParentCard
+    .map((pin) => pin.text.trim())
+    .filter((text) => text.length > 0);
+
+  const sections: string[] = [
+    'Edit the provided concept image for this storyboard card according to the user steering instruction below. Keep the core subject, character, and composition intact except for the requested change.',
+    '',
+    'Steering Instruction (Primary Change):',
+    steerPrompt.trim(),
+    '',
+    'Updated Card Title:',
+    revisedTitle.trim() || 'Branched card',
+    '',
+    'Updated Card Description:',
+    revisedBody.trim() || '(No description)',
+  ];
+
+  if (nonEmptyPins.length > 0) {
+    sections.push('');
+    sections.push('Existing Visual Notes on Parent Card:');
+    nonEmptyPins.forEach((note, idx) => {
+      sections.push(`${idx + 1}. ${note}`);
+    });
+  }
+
+  return sections.join('\n');
+}
+
+export async function blobToSourceImage(blob: Blob): Promise<SourceImageInput> {
+  const normalizedMime = SUPPORTED_RASTER_MIME_TYPES[blob.type.toLowerCase().trim()] ?? 'image/png';
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return {
+    mimeType: normalizedMime,
+    data: window.btoa(binary),
+  };
+}
+
 function decodeBase64ToBlob(base64Data: string, mimeType: string): Blob | null {
   try {
     const cleaned = base64Data.replace(/\s+/g, '');
@@ -106,166 +140,122 @@ function decodeBase64ToBlob(base64Data: string, mimeType: string): Blob | null {
   }
 }
 
-function sanitizeMessage(message: string, apiKey: string): string {
-  if (!apiKey) return message;
-  return message.split(apiKey).join('[redacted]');
-}
-
-function mapHttpErrorToMessage(
-  status: number,
-  body: GeminiGenerateContentResponse | null,
-  apiKey: string
-): string {
-  const apiStatus = (body?.error?.status ?? '').toUpperCase();
-  const apiMsg = sanitizeMessage(body?.error?.message ?? '', apiKey);
-  const lowerMsg = apiMsg.toLowerCase();
-
-  if (
-    status === 401 ||
-    status === 403 ||
-    apiStatus === 'UNAUTHENTICATED' ||
-    apiStatus === 'PERMISSION_DENIED' ||
-    lowerMsg.includes('api key not valid') ||
-    lowerMsg.includes('api_key_invalid') ||
-    lowerMsg.includes('invalid api key')
-  ) {
-    return 'Gemini API key was rejected. Check or replace your key in Settings.';
-  }
-
-  if (
-    status === 429 ||
-    status === 402 ||
-    apiStatus === 'RESOURCE_EXHAUSTED' ||
-    lowerMsg.includes('quota') ||
-    lowerMsg.includes('billing') ||
-    lowerMsg.includes('rate limit')
-  ) {
-    return 'Gemini API quota or billing limit reached. Check your Google AI Studio billing and limits.';
-  }
-
-  if (status >= 500) {
-    return 'Gemini image service encountered a temporary server error. Try again shortly.';
-  }
-
-  if (apiMsg) {
-    return `Gemini request failed (${status}): ${apiMsg}`;
-  }
-
-  return `Gemini request failed with HTTP ${status}.`;
-}
-
-export async function generateGeminiCardImage(
-  prompt: string,
-  apiKey: string
-): Promise<StoredImageBlob[]> {
-  const trimmedKey = apiKey.trim();
-  if (!trimmedKey) {
-    throw new GeminiImageError('Add a Gemini API key in Settings before running an image.');
-  }
-
+export async function steerGeminiCard(params: {
+  title: string;
+  body: string;
+  pins: string[];
+  steerPrompt: string;
+}): Promise<{ title: string; body: string }> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   let response: Response;
   try {
-    response = await window.fetch(GEMINI_IMAGE_ENDPOINT, {
+    response = await window.fetch('/api/gemini/steer', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-goog-api-key': trimmedKey,
       },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [{ text: prompt }],
-          },
-        ],
-        generationConfig: {
-          responseModalities: ['IMAGE'],
-          imageConfig: {
-            imageSize: '1K',
-          },
-        },
-      }),
+      body: JSON.stringify(params),
       signal: controller.signal,
     });
   } catch (err) {
     window.clearTimeout(timeoutId);
     if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new GeminiImageError('Request timed out before Gemini returned an image.');
+      throw new GeminiImageError('Steering request timed out. Try again.');
     }
     throw new GeminiImageError(
-      'Network error contacting Google Gemini API. Check your connection and try again.'
+      'Network error contacting the steering service. Check your connection and try again.'
     );
   }
 
   window.clearTimeout(timeoutId);
 
-  let parsed: GeminiGenerateContentResponse | null = null;
+  let parsed: ServerSteerResponse | null = null;
   try {
-    parsed = (await response.json()) as GeminiGenerateContentResponse;
+    parsed = (await response.json()) as ServerSteerResponse;
   } catch {
     parsed = null;
   }
 
   if (!response.ok) {
-    throw new GeminiImageError(mapHttpErrorToMessage(response.status, parsed, trimmedKey));
+    throw new GeminiImageError(
+      parsed?.error || `Steering request failed with HTTP ${response.status}.`
+    );
   }
 
-  if (!parsed) {
-    throw new GeminiImageError('Gemini returned an unreadable response.');
+  if (!parsed || typeof parsed.title !== 'string' || typeof parsed.body !== 'string') {
+    throw new GeminiImageError('Steering service returned an unreadable response.');
   }
 
-  if (parsed.error) {
-    throw new GeminiImageError(mapHttpErrorToMessage(response.status, parsed, trimmedKey));
+  return {
+    title: parsed.title.trim() || params.title || 'Branched card',
+    body: parsed.body.trim(),
+  };
+}
+
+export async function generateGeminiCardImage(
+  prompt: string,
+  sourceImage?: SourceImageInput | null
+): Promise<StoredImageBlob[]> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await window.fetch('/api/gemini/image', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(sourceImage ? { prompt, sourceImage } : { prompt }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    window.clearTimeout(timeoutId);
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new GeminiImageError('Request timed out before an image was returned.');
+    }
+    throw new GeminiImageError(
+      'Network error contacting the image service. Check your connection and try again.'
+    );
   }
 
-  const candidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
+  window.clearTimeout(timeoutId);
+
+  let parsed: ServerImageResponse | null = null;
+  try {
+    parsed = (await response.json()) as ServerImageResponse;
+  } catch {
+    parsed = null;
+  }
+
+  if (!response.ok) {
+    throw new GeminiImageError(
+      parsed?.error || `Image request failed with HTTP ${response.status}.`
+    );
+  }
+
+  if (!parsed || !Array.isArray(parsed.images)) {
+    throw new GeminiImageError('Image service returned an unreadable response.');
+  }
+
   const collected: StoredImageBlob[] = [];
+  for (const item of parsed.images) {
+    if (!item || typeof item.data !== 'string') continue;
+    const rawMime = (item.mimeType ?? '').toLowerCase().trim();
+    const normalizedMime = SUPPORTED_RASTER_MIME_TYPES[rawMime];
+    if (!normalizedMime) continue;
 
-  for (const candidate of candidates) {
-    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content!.parts! : [];
-    for (const part of parts) {
-      if (!part || part.thought === true) {
-        continue;
-      }
-
-      const inline = part.inlineData ?? part.inline_data;
-      if (!inline || typeof inline.data !== 'string') {
-        continue;
-      }
-
-      const rawMime = (inline.mimeType ?? inline.mime_type ?? '').toLowerCase().trim();
-      const normalizedMime = SUPPORTED_RASTER_MIME_TYPES[rawMime];
-      if (!normalizedMime) {
-        continue;
-      }
-
-      const blob = decodeBase64ToBlob(inline.data, normalizedMime);
-      if (blob) {
-        collected.push({ mimeType: normalizedMime, blob });
-      }
+    const blob = decodeBase64ToBlob(item.data, normalizedMime);
+    if (blob) {
+      collected.push({ mimeType: normalizedMime, blob });
     }
   }
 
   if (collected.length === 0) {
-    const blockReason = parsed.promptFeedback?.blockReason;
-    const finishReasons = candidates
-      .map((c) => c.finishReason ?? '')
-      .filter(Boolean)
-      .join(', ');
-
-    if (
-      blockReason ||
-      /SAFETY|PROHIBITED|BLOCKLIST|RECITATION/i.test(finishReasons)
-    ) {
-      throw new GeminiImageError(
-        'Image generation was blocked by Gemini safety filters. Adjust the card text or pins and try again.'
-      );
-    }
-
     throw new GeminiImageError(
-      'Gemini returned no usable image output. Adjust the card text or pins and try again.'
+      'No usable image output was returned. Adjust the card text or pins and try again.'
     );
   }
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Node, NodeProps } from '@xyflow/react';
+import { Handle, Node, NodeProps, Position } from '@xyflow/react';
 import {
   Check,
   ChevronDown,
@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   Loader2,
   MapPin,
+  Maximize2,
   Pencil,
   X,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import {
   CustomCardRevisionState,
   CustomPinNote,
 } from '../types/storyboard';
+import { ImagePreviewPayload } from './ImageLightboxModal';
 import { PinMarker } from './PinMarker';
 
 export interface CustomNodeData extends Record<string, unknown> {
@@ -30,6 +32,8 @@ export interface CustomNodeData extends Record<string, unknown> {
   revisionState: CustomCardRevisionState;
   imageRuns: CardImageRunView[];
   imageStatus: CardImageStatus;
+  allowRunImage?: boolean;
+  onSelectCard: (cardId: string) => void;
   onAddPin: (cardId: string, xPercent: number, yPercent: number) => void;
   onTogglePin: (pinId: string) => void;
   onUpdatePinText: (pinId: string, text: string) => void;
@@ -38,7 +42,7 @@ export interface CustomNodeData extends Record<string, unknown> {
   onSaveCard: (cardId: string, title: string, body: string) => void;
   onOpenRevision: (cardId: string) => void;
   onRunImage: (cardId: string) => void;
-  onOpenSettings: () => void;
+  onOpenImagePreview: (payload: ImagePreviewPayload) => void;
 }
 
 export type CustomFlowNode = Node<CustomNodeData, 'customCard'>;
@@ -75,6 +79,8 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
     revisionState,
     imageRuns,
     imageStatus,
+    allowRunImage = true,
+    onSelectCard,
     onAddPin,
     onTogglePin,
     onUpdatePinText,
@@ -83,7 +89,7 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
     onSaveCard,
     onOpenRevision,
     onRunImage,
-    onOpenSettings,
+    onOpenImagePreview,
   } = data;
 
   const [isEditing, setIsEditing] = useState(false);
@@ -164,18 +170,33 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
     setIsEditing(false);
   };
 
-  const borderClass = imageStatus.isRunning
-    ? 'border-sky-500/70'
-    : selected
-      ? 'border-slate-500'
-      : 'border-slate-800';
+  const borderClass =
+    card.isBranching || imageStatus.isRunning
+      ? 'border-sky-500/80 ring-1 ring-sky-400/30'
+      : selected
+        ? 'border-sky-400/90 ring-1 ring-sky-400/40'
+        : 'border-slate-800';
   const orderLabel = String(card.order).padStart(2, '0');
   const latestRun = imageRuns.length > 0 ? imageRuns[0] : null;
 
   return (
     <div
-      className={`w-[368px] rounded-xl border ${borderClass} bg-[#131822] text-slate-100 shadow-xl transition-colors duration-150 select-none`}
+      onPointerDownCapture={() => onSelectCard(card.id)}
+      className={`relative w-[368px] rounded-xl border ${borderClass} bg-[#131822] text-slate-100 shadow-xl transition-colors duration-150 select-none`}
     >
+      <Handle
+        type="target"
+        position={Position.Left}
+        isConnectable={false}
+        className="!w-2.5 !h-2.5 !bg-slate-600 !border-2 !border-[#0B0E14]"
+      />
+      <Handle
+        type="source"
+        position={Position.Right}
+        isConnectable={false}
+        className="!w-2.5 !h-2.5 !bg-slate-600 !border-2 !border-[#0B0E14]"
+      />
+
       {/* Pin Coordinate Surface: Header + Body ONLY so image results & history never shift pin coordinates */}
       <div
         ref={cardSurfaceRef}
@@ -192,6 +213,14 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
                 ·
               </span>
               <span className="text-slate-300 font-medium">Card</span>
+              {card.parentCardId && (
+                <>
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span className="text-sky-400 font-medium">Branched</span>
+                </>
+              )}
               {revisionState.acceptedCount > 0 && (
                 <>
                   <span aria-hidden="true" className="text-slate-600">
@@ -204,13 +233,20 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
               )}
             </div>
             {!isEditing && (
-              <h2 className="font-display text-base font-semibold text-slate-100 leading-snug break-words">
-                {card.title}
-              </h2>
+              <>
+                <h2 className="font-display text-base font-semibold text-slate-100 leading-snug break-words">
+                  {card.title}
+                </h2>
+                {card.steerPrompt && (
+                  <p className="text-[11px] text-slate-400 mt-1 leading-snug break-words">
+                    Direction: {card.steerPrompt}
+                  </p>
+                )}
+              </>
             )}
           </div>
 
-          {!isEditing && (
+          {!isEditing && !card.isBranching && (
             <button
               type="button"
               onClick={handleStartEdit}
@@ -286,8 +322,21 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
             </div>
           </form>
         ) : (
-          <div className="px-4 py-3.5 cursor-crosshair min-h-[84px]">
-            {card.body.trim().length > 0 ? (
+          <div className="px-4 py-3.5 cursor-crosshair min-h-[84px] space-y-2.5">
+            {card.branchError && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+              >
+                {card.branchError}
+              </div>
+            )}
+            {card.isBranching ? (
+              <div className="py-3 flex items-center gap-2 text-xs text-sky-300">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                <span>Generating branched revision...</span>
+              </div>
+            ) : card.body.trim().length > 0 ? (
               <div className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap break-words">
                 {card.body}
               </div>
@@ -333,29 +382,32 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 ml-auto shrink-0">
-            <button
-              type="button"
-              disabled={imageStatus.isRunning}
-              onClick={() => onRunImage(card.id)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 hover:border-sky-400 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-            >
-              {imageStatus.isRunning ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  <span>Running...</span>
-                </>
-              ) : (
-                <>
-                  <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Run image</span>
-                </>
-              )}
-            </button>
+            {allowRunImage && (
+              <button
+                type="button"
+                disabled={imageStatus.isRunning || card.isBranching}
+                onClick={() => onRunImage(card.id)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 hover:border-sky-400 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                {imageStatus.isRunning ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    <span>Running...</span>
+                  </>
+                ) : (
+                  <>
+                    <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Run image</span>
+                  </>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
+              disabled={card.isBranching}
               onClick={() => onOpenRevision(card.id)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#1A2130] text-slate-100 hover:border-sky-400/70 hover:text-sky-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#1A2130] text-slate-100 hover:border-sky-400/70 hover:text-sky-200 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
             >
               <FileEdit className="w-3.5 h-3.5" aria-hidden="true" />
               <span>
@@ -367,9 +419,11 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
           </div>
         </div>
 
-        <p className="text-[11px] text-slate-500 leading-snug">
-          Sends this card&apos;s text &amp; pins to Google · May incur Gemini API charges
-        </p>
+        {allowRunImage && (
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Uses this card&apos;s title, body &amp; pins to generate a 2D concept image
+          </p>
+        )}
 
         {/* Running state */}
         {imageStatus.isRunning && (
@@ -383,18 +437,9 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
         {imageStatus.error && (
           <div
             role="alert"
-            className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 space-y-1.5"
+            className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
           >
-            <div>{imageStatus.error}</div>
-            {imageStatus.missingKey && (
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                className="inline-flex items-center text-xs font-semibold text-sky-300 hover:text-sky-200 underline underline-offset-2 cursor-pointer"
-              >
-                Add Gemini API key in Settings
-              </button>
-            )}
+            {imageStatus.error}
           </div>
         )}
 
@@ -424,34 +469,60 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
             </div>
 
             <div className="space-y-2">
-              {latestRun.images.map((img, idx) => (
-                <div
-                  key={`${latestRun.id}-${idx}`}
-                  className="rounded-lg border border-slate-800 bg-[#0B0E14] overflow-hidden"
-                >
-                  <img
-                    src={img.objectUrl}
-                    alt={`${card.title} concept ${idx + 1}`}
-                    className="w-full max-h-52 object-contain bg-[#0B0E14]"
-                  />
-                  <div className="px-2.5 py-1.5 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-mono text-slate-400">{img.mimeType}</span>
-                    <a
-                      href={img.objectUrl}
-                      download={buildDownloadFilename(
-                        latestRun.cardTitleSnapshot || card.title,
-                        latestRun.id,
-                        idx,
-                        img.extension
-                      )}
-                      className="inline-flex items-center gap-1 font-medium text-sky-300 hover:text-sky-200 cursor-pointer"
+              {latestRun.images.map((img, idx) => {
+                const cardLabel = latestRun.cardTitleSnapshot || card.title;
+                const downloadFilename = buildDownloadFilename(
+                  cardLabel,
+                  latestRun.id,
+                  idx,
+                  img.extension
+                );
+                return (
+                  <div
+                    key={`${latestRun.id}-${idx}`}
+                    className="rounded-lg border border-slate-800 bg-[#0B0E14] overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenImagePreview({
+                          imageUrl: img.objectUrl,
+                          mimeType: img.mimeType,
+                          cardTitle: cardLabel,
+                          createdAt: latestRun.createdAt,
+                          downloadFilename,
+                          runLabel: 'Latest run',
+                        })
+                      }
+                      aria-label={`View ${cardLabel} concept ${idx + 1} fullscreen`}
+                      className="group relative block w-full bg-[#0B0E14] cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky-400"
                     >
-                      <Download className="w-3 h-3" aria-hidden="true" />
-                      <span>Download</span>
-                    </a>
+                      <img
+                        src={img.objectUrl}
+                        alt={`${card.title} concept ${idx + 1}`}
+                        className="block w-full max-h-52 object-contain bg-[#0B0E14]"
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center justify-center w-7 h-7 rounded-md border border-slate-700/80 bg-[#0B0E14]/85 text-slate-200 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      </span>
+                    </button>
+                    <div className="px-2.5 py-1.5 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-mono text-slate-400">{img.mimeType}</span>
+                      <a
+                        href={img.objectUrl}
+                        download={downloadFilename}
+                        className="inline-flex items-center gap-1 font-medium text-sky-300 hover:text-sky-200 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" aria-hidden="true" />
+                        <span>Download</span>
+                      </a>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Expandable Run History (newest first) */}
@@ -492,34 +563,56 @@ export function CustomCardNode({ data, selected }: NodeProps<CustomFlowNode>) {
                         </span>
                       </div>
                       <div className="space-y-1.5">
-                        {run.images.map((img, imgIdx) => (
-                          <div
-                            key={`${run.id}-hist-${imgIdx}`}
-                            className="flex items-center justify-between gap-2.5"
-                          >
-                            <img
-                              src={img.objectUrl}
-                              alt={`Run thumbnail ${runIdx + 1}-${imgIdx + 1}`}
-                              className="w-12 h-12 rounded border border-slate-800 object-cover bg-[#131822] shrink-0"
-                            />
-                            <div className="min-w-0 flex-1 text-[11px] text-slate-400 truncate font-mono">
-                              {img.extension.toUpperCase()}
-                            </div>
-                            <a
-                              href={img.objectUrl}
-                              download={buildDownloadFilename(
-                                run.cardTitleSnapshot || card.title,
-                                run.id,
-                                imgIdx,
-                                img.extension
-                              )}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-sky-300 hover:text-sky-200 hover:bg-slate-800 rounded transition-colors shrink-0 cursor-pointer"
+                        {run.images.map((img, imgIdx) => {
+                          const cardLabel = run.cardTitleSnapshot || card.title;
+                          const runLabel =
+                            runIdx === 0 ? 'Latest run' : `Run #${imageRuns.length - runIdx}`;
+                          const downloadFilename = buildDownloadFilename(
+                            cardLabel,
+                            run.id,
+                            imgIdx,
+                            img.extension
+                          );
+                          return (
+                            <div
+                              key={`${run.id}-hist-${imgIdx}`}
+                              className="flex items-center justify-between gap-2.5"
                             >
-                              <Download className="w-3 h-3" aria-hidden="true" />
-                              <span>Download</span>
-                            </a>
-                          </div>
-                        ))}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenImagePreview({
+                                    imageUrl: img.objectUrl,
+                                    mimeType: img.mimeType,
+                                    cardTitle: cardLabel,
+                                    createdAt: run.createdAt,
+                                    downloadFilename,
+                                    runLabel,
+                                  })
+                                }
+                                aria-label={`View ${cardLabel} ${runLabel} thumbnail ${imgIdx + 1} fullscreen`}
+                                className="group relative w-12 h-12 rounded border border-slate-800 hover:border-sky-400/70 bg-[#131822] shrink-0 overflow-hidden cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                              >
+                                <img
+                                  src={img.objectUrl}
+                                  alt={`Run thumbnail ${runIdx + 1}-${imgIdx + 1}`}
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                              <div className="min-w-0 flex-1 text-[11px] text-slate-400 truncate font-mono">
+                                {img.extension.toUpperCase()}
+                              </div>
+                              <a
+                                href={img.objectUrl}
+                                download={downloadFilename}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-sky-300 hover:text-sky-200 hover:bg-slate-800 rounded transition-colors shrink-0 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" aria-hidden="true" />
+                                <span>Download</span>
+                              </a>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   ))}

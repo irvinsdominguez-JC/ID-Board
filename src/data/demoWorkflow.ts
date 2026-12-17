@@ -147,6 +147,9 @@ export function createInitialBoardState(): BoardState {
     cards: createInitialCards(),
     pins: [],
     revisions: createInitialRevisions(),
+    branches: [],
+    branchPins: [],
+    branchRevisions: {},
     viewport: null,
   };
 }
@@ -468,5 +471,23 @@ export function generateCustomCardSampleRevision(
   return {
     title: card.title,
     body: revisedLines.join('\n'),
+  };
+}
+
+export function buildSimulatedDemoBranchContent(
+  parentTitle: string,
+  parentSummaryOrBody: string,
+  steerPrompt: string
+): { title: string; body: string } {
+  const cleanedPrompt = steerPrompt.trim();
+  const baseBody = parentSummaryOrBody.trim();
+  const lines = [
+    baseBody ? baseBody : `Branched from "${parentTitle}".`,
+    '',
+    `Simulated branch direction: ${cleanedPrompt}`,
+  ];
+  return {
+    title: `${parentTitle} — Branch`,
+    body: lines.join('\n'),
   };
 }

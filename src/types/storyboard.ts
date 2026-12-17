@@ -64,6 +64,9 @@ export interface BoardState {
   cards: Record<CardId, StoryboardCard>;
   pins: PinNote[];
   revisions: Record<CardId, CardRevisionState>;
+  branches?: CustomCard[];
+  branchPins?: CustomPinNote[];
+  branchRevisions?: Record<string, CustomCardRevisionState>;
   viewport: BoardViewport | null;
 }
 
@@ -73,6 +76,10 @@ export interface CustomCard {
   title: string;
   body: string;
   position: { x: number; y: number };
+  parentCardId?: string;
+  steerPrompt?: string;
+  isBranching?: boolean;
+  branchError?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -146,6 +153,5 @@ export interface CardImageRunView {
 export interface CardImageStatus {
   isRunning: boolean;
   error: string | null;
-  missingKey: boolean;
   storageWarning: string | null;
 }

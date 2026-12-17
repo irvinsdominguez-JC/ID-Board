@@ -35,6 +35,7 @@ export interface WorkflowNodeData extends Record<string, unknown> {
   onDeletePin: (pinId: string) => void;
   onClosePin: () => void;
   onOpenRevision: (cardId: CardId) => void;
+  onSelectCard: (cardId: string) => void;
 }
 
 export type WorkflowFlowNode = Node<WorkflowNodeData, 'workflowCard'>;
@@ -77,6 +78,7 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
     onDeletePin,
     onClosePin,
     onOpenRevision,
+    onSelectCard,
   } = data;
 
   const cardSurfaceRef = useRef<HTMLDivElement | null>(null);
@@ -126,12 +128,13 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
     card.status === 'Working'
       ? 'border-sky-500/70'
       : selected
-        ? 'border-slate-500'
+        ? 'border-sky-400/90 ring-1 ring-sky-400/40'
         : 'border-slate-800';
 
   return (
     <div
       ref={cardSurfaceRef}
+      onPointerDownCapture={() => onSelectCard(card.id)}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
       className={`relative ${cardWidthClass} rounded-xl border ${borderClass} bg-[#131822] text-slate-100 shadow-xl transition-colors duration-150 select-none`}
@@ -145,14 +148,12 @@ export function WorkflowCardNode({ data, selected }: NodeProps<WorkflowFlowNode>
           className="!w-2.5 !h-2.5 !bg-slate-600 !border-2 !border-[#0B0E14]"
         />
       )}
-      {card.order < 3 && (
-        <Handle
-          type="source"
-          position={Position.Right}
-          isConnectable={false}
-          className="!w-2.5 !h-2.5 !bg-slate-600 !border-2 !border-[#0B0E14]"
-        />
-      )}
+      <Handle
+        type="source"
+        position={Position.Right}
+        isConnectable={false}
+        className="!w-2.5 !h-2.5 !bg-slate-600 !border-2 !border-[#0B0E14]"
+      />
 
       {/* Card Header */}
       <div className="px-4 pt-4 pb-3 border-b border-slate-800/90 flex items-start justify-between gap-3">

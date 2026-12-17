@@ -76,12 +76,64 @@ export function loadBoardState(): BoardState {
     const normalizedDemoState =
       parsed.demoState === 'running' ? (allDone ? 'completed' : 'idle') : parsed.demoState ?? 'idle';
 
+    const branches = Array.isArray(parsed.branches)
+      ? parsed.branches
+          .filter(
+            (c) =>
+              c &&
+              typeof c.id === 'string' &&
+              typeof c.title === 'string' &&
+              c.position &&
+              typeof c.position.x === 'number' &&
+              typeof c.position.y === 'number'
+          )
+          .map((c) => ({ ...c, isBranching: false }))
+      : [];
+
+    const validBranchIds = new Set(branches.map((c) => c.id));
+    const branchPins = Array.isArray(parsed.branchPins)
+      ? parsed.branchPins.filter(
+          (pin) =>
+            pin &&
+            typeof pin.id === 'string' &&
+            validBranchIds.has(pin.cardId) &&
+            typeof pin.xPercent === 'number' &&
+            typeof pin.yPercent === 'number'
+        )
+      : [];
+
+    const branchRevisions: Record<string, NonNullable<BoardState['branchRevisions']>[string]> = {};
+    if (parsed.branchRevisions && typeof parsed.branchRevisions === 'object') {
+      for (const bCard of branches) {
+        const rev = parsed.branchRevisions[bCard.id];
+        if (rev) {
+          branchRevisions[bCard.id] = {
+            cardId: bCard.id,
+            brief: typeof rev.brief === 'string' ? rev.brief : '',
+            preview:
+              rev.preview && typeof rev.preview.body === 'string'
+                ? {
+                    title: typeof rev.preview.title === 'string' ? rev.preview.title : bCard.title,
+                    body: rev.preview.body,
+                  }
+                : null,
+            status: rev.status ?? 'idle',
+            acceptedCount: typeof rev.acceptedCount === 'number' ? rev.acceptedCount : 0,
+            lastUpdatedAt: typeof rev.lastUpdatedAt === 'number' ? rev.lastUpdatedAt : null,
+          };
+        }
+      }
+    }
+
     return {
       version: 1,
       demoState: normalizedDemoState,
       cards: mergedCards,
       pins: validPins,
       revisions: mergedRevisions,
+      branches,
+      branchPins,
+      branchRevisions,
       viewport:
         parsed.viewport &&
         typeof parsed.viewport.x === 'number' &&
@@ -122,15 +174,20 @@ export function loadCustomProjectState(): CustomProjectState | null {
     }
 
     const cards = Array.isArray(parsed.cards)
-      ? parsed.cards.filter(
-          (c) =>
-            c &&
-            typeof c.id === 'string' &&
-            typeof c.title === 'string' &&
-            c.position &&
-            typeof c.position.x === 'number' &&
-            typeof c.position.y === 'number'
-        )
+      ? parsed.cards
+          .filter(
+            (c) =>
+              c &&
+              typeof c.id === 'string' &&
+              typeof c.title === 'string' &&
+              c.position &&
+              typeof c.position.x === 'number' &&
+              typeof c.position.y === 'number'
+          )
+          .map((c) => ({
+            ...c,
+            isBranching: false,
+          }))
       : [];
 
     const validCardIds = new Set(cards.map((c) => c.id));

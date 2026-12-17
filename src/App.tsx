@@ -14,15 +14,17 @@ import {
   Viewport,
 } from '@xyflow/react';
 import { Plus } from 'lucide-react';
+import { BottomPromptBar, SelectedSteerTarget } from './components/BottomPromptBar';
 import { CustomCardNode, CustomFlowNode } from './components/CustomCardNode';
+import { ImageLightboxModal, ImagePreviewPayload } from './components/ImageLightboxModal';
 import { AddCardModal, NewProjectModal } from './components/ProjectModals';
 import { RevisionModal } from './components/RevisionModal';
-import { SettingsModal } from './components/SettingsModal';
 import { TopBar } from './components/TopBar';
 import { WorkflowCardNode, WorkflowFlowNode } from './components/WorkflowCardNode';
 import {
   buildCardRevisionBrief,
   buildCustomCardRevisionBrief,
+  buildSimulatedDemoBranchContent,
   CARD_ORDER,
   createInitialBoardState,
   generateCustomCardSampleRevision,
@@ -42,14 +44,12 @@ import {
   PinNote,
 } from './types/storyboard';
 import {
-  clearRememberedApiKey,
-  loadRememberedApiKey,
-  saveApiKeyPreference,
-} from './utils/apiKeyStorage';
-import {
+  blobToSourceImage,
   buildCardImagePrompt,
+  buildSteeredImageEditPrompt,
   generateGeminiCardImage,
   getExtensionForMimeType,
+  steerGeminiCard,
 } from './utils/geminiImage';
 import { getProjectImageRuns, saveImageRun } from './utils/imageDb';
 import {
@@ -72,12 +72,21 @@ const nodeTypes: NodeTypes = {
 const DEFAULT_IMAGE_STATUS: CardImageStatus = {
   isRunning: false,
   error: null,
-  missingKey: false,
   storageWarning: null,
 };
 
 function makeRunCompositeKey(projectId: string, cardId: string): string {
   return `${projectId}:${cardId}`;
+}
+
+function truncateEdgeLabel(text: string, maxLen = 34): string {
+  const cleaned = text.trim().replace(/\s+/g, ' ');
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+function isCoreDemoCardId(cardId: string): cardId is CardId {
+  return (CARD_ORDER as string[]).includes(cardId);
 }
 
 function recordToRunView(
@@ -115,23 +124,19 @@ function StoryboardCanvas() {
     loadActiveBoardMode(loadCustomProjectState() !== null)
   );
 
-  // In-memory Gemini API key (only persisted to dedicated localStorage key if user opts in)
-  const initialKeyStateRef = useRef(loadRememberedApiKey());
-  const [apiKey, setApiKey] = useState<string>(initialKeyStateRef.current.key);
-  const [isKeyRemembered, setIsKeyRemembered] = useState<boolean>(
-    initialKeyStateRef.current.remembered
-  );
-
   // Per-(projectId:cardId) image runs & status
   const [imageRunsByKey, setImageRunsByKey] = useState<Record<string, CardImageRunView[]>>({});
   const [imageStatusByKey, setImageStatusByKey] = useState<Record<string, CardImageStatus>>({});
 
   const [openPinId, setOpenPinId] = useState<string | null>(null);
   const [newlyCreatedPinId, setNewlyCreatedPinId] = useState<string | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [isSteering, setIsSteering] = useState(false);
+  const [steerError, setSteerError] = useState<string | null>(null);
   const [activeRevisionCardId, setActiveRevisionCardId] = useState<string | null>(null);
+  const [activeLightboxImage, setActiveLightboxImage] = useState<ImagePreviewPayload | null>(null);
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
   const [showAddCardModal, setShowAddCardModal] = useState(false);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
   const initialHasViewportRef = useRef<boolean>(
@@ -243,32 +248,6 @@ function StoryboardCanvas() {
     saveActiveBoardMode(activeBoard);
   }, [activeBoard]);
 
-  const handleSaveApiKey = useCallback((key: string, remember: boolean) => {
-    const trimmed = key.trim();
-    const result = saveApiKeyPreference(trimmed, remember);
-    setApiKey(trimmed);
-    setIsKeyRemembered(result.persisted);
-    // Clear any missing-key error on custom cards once a key is supplied
-    if (trimmed) {
-      setImageStatusByKey((prev) => {
-        const next: Record<string, CardImageStatus> = {};
-        for (const [k, status] of Object.entries(prev)) {
-          next[k] = status.missingKey
-            ? { ...status, error: null, missingKey: false }
-            : status;
-        }
-        return next;
-      });
-    }
-    return result;
-  }, []);
-
-  const handleClearApiKey = useCallback(() => {
-    clearRememberedApiKey();
-    setApiKey('');
-    setIsKeyRemembered(false);
-  }, []);
-
   const applyViewportForBoard = useCallback(
     (mode: BoardMode, targetProject: CustomProjectState | null, targetDemo: BoardState) => {
       window.requestAnimationFrame(() => {
@@ -288,7 +267,10 @@ function StoryboardCanvas() {
       if (mode === 'project' && !customProject) return;
       setOpenPinId(null);
       setNewlyCreatedPinId(null);
+      setSelectedCardId(null);
+      setSteerError(null);
       setActiveRevisionCardId(null);
+      setActiveLightboxImage(null);
       setActiveBoard(mode);
       applyViewportForBoard(mode, customProject, demoBoard);
     },
@@ -310,7 +292,10 @@ function StoryboardCanvas() {
       };
       setOpenPinId(null);
       setNewlyCreatedPinId(null);
+      setSelectedCardId(null);
+      setSteerError(null);
       setActiveRevisionCardId(null);
+      setActiveLightboxImage(null);
       setShowNewProjectModal(false);
       setCustomProject(nextProject);
       setActiveBoard('project');
@@ -374,22 +359,36 @@ function StoryboardCanvas() {
           },
         };
       });
+      setSelectedCardId(id);
       setShowAddCardModal(false);
     },
     [customProject, screenToFlowPosition]
   );
 
-  const handleSaveCustomCard = useCallback((cardId: string, title: string, body: string) => {
-    setCustomProject((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        cards: prev.cards.map((c) =>
-          c.id === cardId ? { ...c, title, body, updatedAt: Date.now() } : c
-        ),
-      };
-    });
-  }, []);
+  const handleSaveCustomCard = useCallback(
+    (cardId: string, title: string, body: string) => {
+      if (activeBoard === 'demo') {
+        setDemoBoard((prev) => ({
+          ...prev,
+          branches: (prev.branches ?? []).map((c) =>
+            c.id === cardId ? { ...c, title, body, updatedAt: Date.now() } : c
+          ),
+        }));
+        return;
+      }
+
+      setCustomProject((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          cards: prev.cards.map((c) =>
+            c.id === cardId ? { ...c, title, body, updatedAt: Date.now() } : c
+          ),
+        };
+      });
+    },
+    [activeBoard]
+  );
 
   // Real Gemini 3.1 Flash Lite Image generation per custom card (never runs on load/edit/save/reload)
   const handleRunCardImage = useCallback(
@@ -409,20 +408,6 @@ function StoryboardCanvas() {
         return;
       }
 
-      const keySnapshot = apiKey.trim();
-      if (!keySnapshot) {
-        setImageStatusByKey((prev) => ({
-          ...prev,
-          [runKey]: {
-            isRunning: false,
-            error: 'No Gemini API key set.',
-            missingKey: true,
-            storageWarning: prev[runKey]?.storageWarning ?? null,
-          },
-        }));
-        return;
-      }
-
       // Snapshot ONLY this card's saved title, body, and non-empty pins
       const isolatedPins = project.pins.filter((p) => p.cardId === targetCardId);
       const promptSnapshot = buildCardImagePrompt(card, isolatedPins);
@@ -435,13 +420,12 @@ function StoryboardCanvas() {
         [runKey]: {
           isRunning: true,
           error: null,
-          missingKey: false,
           storageWarning: null,
         },
       }));
 
       try {
-        const images = await generateGeminiCardImage(promptSnapshot, keySnapshot);
+        const images = await generateGeminiCardImage(promptSnapshot);
 
         const record: ImageRunRecord = {
           id: runId,
@@ -480,7 +464,6 @@ function StoryboardCanvas() {
             [runKey]: {
               isRunning: false,
               error: null,
-              missingKey: false,
               storageWarning,
             },
           }));
@@ -497,13 +480,11 @@ function StoryboardCanvas() {
           err instanceof Error
             ? err.message
             : 'Image generation failed. Check your connection and try again.';
-        const rejectedKey = message.toLowerCase().includes('settings');
         setImageStatusByKey((prev) => ({
           ...prev,
           [runKey]: {
             isRunning: false,
             error: message,
-            missingKey: rejectedKey,
             storageWarning: prev[runKey]?.storageWarning ?? null,
           },
         }));
@@ -511,7 +492,310 @@ function StoryboardCanvas() {
         pendingImageRunsRef.current.delete(runKey);
       }
     },
-    [apiKey, trackObjectUrl]
+    [trackObjectUrl]
+  );
+
+  const handleSteerSelectedCard = useCallback(
+    async (steerPrompt: string) => {
+      const cleanedPrompt = steerPrompt.trim();
+      if (!cleanedPrompt || !selectedCardId) return;
+
+      setSteerError(null);
+
+      // Demo board: create an isolated simulated branch card (no live AI calls)
+      if (activeBoard === 'demo') {
+        const currentDemo = latestDemoRef.current;
+        const parentCore = isCoreDemoCardId(selectedCardId)
+          ? currentDemo.cards[selectedCardId]
+          : null;
+        const parentBranch = !parentCore
+          ? (currentDemo.branches ?? []).find((b) => b.id === selectedCardId) ?? null
+          : null;
+
+        const parentTitle = parentCore
+          ? parentCore.title
+          : parentBranch
+            ? parentBranch.title
+            : '';
+        const parentPos = parentCore
+          ? parentCore.position
+          : parentBranch
+            ? parentBranch.position
+            : null;
+        if (!parentPos) return;
+
+        const parentSummaryOrBody = parentCore
+          ? parentCore.content
+            ? [parentCore.content.summary, ...parentCore.content.bullets.map((b) => `- ${b}`)].join('\n')
+            : parentCore.subtitle
+          : parentBranch?.body ?? '';
+
+        const siblingCount = (currentDemo.branches ?? []).filter(
+          (b) => b.parentCardId === selectedCardId
+        ).length;
+
+        const branchId = `demo-branch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const simulated = buildSimulatedDemoBranchContent(
+          parentTitle,
+          parentSummaryOrBody,
+          cleanedPrompt
+        );
+        const now = Date.now();
+        const newBranchCard: CustomCard = {
+          id: branchId,
+          order: CARD_ORDER.length + (currentDemo.branches?.length ?? 0) + 1,
+          title: simulated.title,
+          body: simulated.body,
+          position: {
+            x: Math.round(parentPos.x + 440),
+            y: Math.round(parentPos.y + siblingCount * 300),
+          },
+          parentCardId: selectedCardId,
+          steerPrompt: cleanedPrompt,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        setDemoBoard((prev) => ({
+          ...prev,
+          branches: [...(prev.branches ?? []), newBranchCard],
+          branchRevisions: {
+            ...(prev.branchRevisions ?? {}),
+            [branchId]: {
+              cardId: branchId,
+              brief: '',
+              preview: null,
+              status: 'idle',
+              acceptedCount: 0,
+              lastUpdatedAt: null,
+            },
+          },
+        }));
+        setSelectedCardId(branchId);
+        window.requestAnimationFrame(() => {
+          fitView({
+            nodes: [{ id: selectedCardId }, { id: branchId }],
+            padding: 0.24,
+            maxZoom: 1,
+            duration: 350,
+          });
+        });
+        return;
+      }
+
+      // Custom project board: real Gemini text steering + image-to-image editing if parent has an image
+      const project = latestProjectRef.current;
+      if (!project) return;
+
+      const parentCard = project.cards.find((c) => c.id === selectedCardId);
+      if (!parentCard) return;
+
+      const targetProjectId = project.id;
+      const parentCardId = parentCard.id;
+      const parentPins = project.pins.filter((p) => p.cardId === parentCardId);
+      const nonEmptyPinNotes = parentPins
+        .map((p) => p.text.trim())
+        .filter((t) => t.length > 0);
+
+      const parentRunKey = makeRunCompositeKey(targetProjectId, parentCardId);
+      const parentLatestRun = (imageRunsByKey[parentRunKey] ?? [])[0];
+      const parentLatestImage = parentLatestRun?.images?.[0] ?? null;
+
+      const siblingCount = project.cards.filter((c) => c.parentCardId === parentCardId).length;
+      const branchId = `card-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const yStep = parentLatestImage ? 460 : 300;
+      const now = Date.now();
+
+      const pendingBranchCard: CustomCard = {
+        id: branchId,
+        order: project.cards.length + 1,
+        title: `${parentCard.title} (Branched)`,
+        body: '',
+        position: {
+          x: Math.round(parentCard.position.x + 440),
+          y: Math.round(parentCard.position.y + siblingCount * yStep),
+        },
+        parentCardId,
+        steerPrompt: cleanedPrompt,
+        isBranching: true,
+        branchError: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setIsSteering(true);
+      setCustomProject((prev) => {
+        if (!prev || prev.id !== targetProjectId) return prev;
+        return {
+          ...prev,
+          cards: [...prev.cards, pendingBranchCard],
+          revisions: {
+            ...prev.revisions,
+            [branchId]: {
+              cardId: branchId,
+              brief: '',
+              preview: null,
+              status: 'idle',
+              acceptedCount: 0,
+              lastUpdatedAt: null,
+            },
+          },
+        };
+      });
+      setSelectedCardId(branchId);
+
+      window.requestAnimationFrame(() => {
+        fitView({
+          nodes: [{ id: parentCardId }, { id: branchId }],
+          padding: 0.24,
+          maxZoom: 1,
+          duration: 350,
+        });
+      });
+
+      let revisedTitle = pendingBranchCard.title;
+      let revisedBody = parentCard.body;
+
+      try {
+        const steered = await steerGeminiCard({
+          title: parentCard.title,
+          body: parentCard.body,
+          pins: nonEmptyPinNotes,
+          steerPrompt: cleanedPrompt,
+        });
+        revisedTitle = steered.title;
+        revisedBody = steered.body;
+
+        setCustomProject((prev) => {
+          if (!prev || prev.id !== targetProjectId) return prev;
+          return {
+            ...prev,
+            cards: prev.cards.map((c) =>
+              c.id === branchId
+                ? {
+                    ...c,
+                    title: revisedTitle,
+                    body: revisedBody,
+                    isBranching: false,
+                    branchError: null,
+                    updatedAt: Date.now(),
+                  }
+                : c
+            ),
+          };
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Failed to steer card direction.';
+        setCustomProject((prev) => {
+          if (!prev || prev.id !== targetProjectId) return prev;
+          return {
+            ...prev,
+            cards: prev.cards.map((c) =>
+              c.id === branchId
+                ? {
+                    ...c,
+                    body: parentCard.body,
+                    isBranching: false,
+                    branchError: message,
+                    updatedAt: Date.now(),
+                  }
+                : c
+            ),
+          };
+        });
+        setSteerError(message);
+        setIsSteering(false);
+        return;
+      } finally {
+        setIsSteering(false);
+      }
+
+      // If parent card had a concept image, automatically edit/branch its image using the steering prompt
+      if (parentLatestImage) {
+        const branchRunKey = makeRunCompositeKey(targetProjectId, branchId);
+        pendingImageRunsRef.current.add(branchRunKey);
+        setImageStatusByKey((prev) => ({
+          ...prev,
+          [branchRunKey]: {
+            isRunning: true,
+            error: null,
+            storageWarning: null,
+          },
+        }));
+
+        try {
+          const blobRes = await window.fetch(parentLatestImage.objectUrl);
+          const sourceBlob = await blobRes.blob();
+          const sourceImage = await blobToSourceImage(sourceBlob);
+          const editPrompt = buildSteeredImageEditPrompt(
+            cleanedPrompt,
+            revisedTitle,
+            revisedBody,
+            parentPins
+          );
+
+          const editedImages = await generateGeminiCardImage(editPrompt, sourceImage);
+          const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const record: ImageRunRecord = {
+            id: runId,
+            projectId: targetProjectId,
+            cardId: branchId,
+            createdAt: Date.now(),
+            promptSnapshot: editPrompt,
+            cardTitleSnapshot: revisedTitle,
+            images: editedImages,
+          };
+
+          let savedToDb = true;
+          let storageWarning: string | null = null;
+          try {
+            await saveImageRun(record);
+          } catch {
+            savedToDb = false;
+            storageWarning =
+              'Local image storage failed. You can download this image now, but it was not saved.';
+          }
+
+          const currentProj = latestProjectRef.current;
+          const cardStillExists =
+            currentProj?.id === targetProjectId &&
+            currentProj.cards.some((c) => c.id === branchId);
+
+          if (cardStillExists) {
+            const runView = recordToRunView(record, savedToDb, trackObjectUrl);
+            setImageRunsByKey((prev) => ({
+              ...prev,
+              [branchRunKey]: [runView, ...(prev[branchRunKey] ?? [])],
+            }));
+            setImageStatusByKey((prev) => ({
+              ...prev,
+              [branchRunKey]: {
+                isRunning: false,
+                error: null,
+                storageWarning,
+              },
+            }));
+          }
+        } catch (err) {
+          const message =
+            err instanceof Error
+              ? err.message
+              : 'Failed to generate revised concept image for branched card.';
+          setImageStatusByKey((prev) => ({
+            ...prev,
+            [branchRunKey]: {
+              isRunning: false,
+              error: message,
+              storageWarning: null,
+            },
+          }));
+        } finally {
+          pendingImageRunsRef.current.delete(branchRunKey);
+        }
+      }
+    },
+    [activeBoard, selectedCardId, imageRunsByKey, fitView, trackObjectUrl]
   );
 
   // Demo run controls (isolated from customProject)
@@ -643,6 +927,8 @@ function StoryboardCanvas() {
     clearBoardState();
     setOpenPinId(null);
     setNewlyCreatedPinId(null);
+    setSelectedCardId(null);
+    setSteerError(null);
     setActiveRevisionCardId(null);
     setDemoBoard(createInitialBoardState());
     window.requestAnimationFrame(() => {
@@ -680,7 +966,7 @@ function StoryboardCanvas() {
     []
   );
 
-  // Pin handlers for Custom Project board
+  // Pin handlers for Custom Project cards & Demo branched cards
   const handleAddCustomPin = useCallback(
     (cardId: string, xPercent: number, yPercent: number) => {
       const id = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -692,17 +978,24 @@ function StoryboardCanvas() {
         text: '',
         createdAt: Date.now(),
       };
-      setCustomProject((prev) => {
-        if (!prev) return prev;
-        return {
+      if (activeBoard === 'demo') {
+        setDemoBoard((prev) => ({
           ...prev,
-          pins: [...prev.pins, newPin],
-        };
-      });
+          branchPins: [...(prev.branchPins ?? []), newPin],
+        }));
+      } else {
+        setCustomProject((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            pins: [...prev.pins, newPin],
+          };
+        });
+      }
       setNewlyCreatedPinId(id);
       setOpenPinId(id);
     },
-    []
+    [activeBoard]
   );
 
   const handleTogglePin = useCallback((pinId: string) => {
@@ -724,6 +1017,9 @@ function StoryboardCanvas() {
         setDemoBoard((prev) => ({
           ...prev,
           pins: prev.pins.map((pin) => (pin.id === pinId ? { ...pin, text } : pin)),
+          branchPins: (prev.branchPins ?? []).map((pin) =>
+            pin.id === pinId ? { ...pin, text } : pin
+          ),
         }));
       }
     },
@@ -744,6 +1040,7 @@ function StoryboardCanvas() {
         setDemoBoard((prev) => ({
           ...prev,
           pins: prev.pins.filter((pin) => pin.id !== pinId),
+          branchPins: (prev.branchPins ?? []).filter((pin) => pin.id !== pinId),
         }));
       }
       setOpenPinId((curr) => (curr === pinId ? null : curr));
@@ -785,6 +1082,35 @@ function StoryboardCanvas() {
             ...prev,
             revisions: {
               ...prev.revisions,
+              [cardId]: {
+                ...existingRev,
+                brief: nextBrief,
+                status: existingRev.preview ? 'previewing' : 'briefing',
+              },
+            },
+          };
+        });
+      } else if (!isCoreDemoCardId(cardId)) {
+        setDemoBoard((prev) => {
+          const card = (prev.branches ?? []).find((c) => c.id === cardId);
+          if (!card) return prev;
+          const existingRev = (prev.branchRevisions ?? {})[cardId] ?? {
+            cardId,
+            brief: '',
+            preview: null,
+            status: 'idle' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          const isolatedPins = (prev.branchPins ?? []).filter((p) => p.cardId === cardId);
+          const nextBrief =
+            existingRev.status === 'previewing' && existingRev.brief.trim().length > 0
+              ? existingRev.brief
+              : buildCustomCardRevisionBrief(card, isolatedPins);
+          return {
+            ...prev,
+            branchRevisions: {
+              ...(prev.branchRevisions ?? {}),
               [cardId]: {
                 ...existingRev,
                 brief: nextBrief,
@@ -843,6 +1169,24 @@ function StoryboardCanvas() {
             },
           };
         });
+      } else if (!isCoreDemoCardId(cardId)) {
+        setDemoBoard((prev) => {
+          const existing = (prev.branchRevisions ?? {})[cardId] ?? {
+            cardId,
+            brief: '',
+            preview: null,
+            status: 'briefing' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          return {
+            ...prev,
+            branchRevisions: {
+              ...(prev.branchRevisions ?? {}),
+              [cardId]: { ...existing, brief },
+            },
+          };
+        });
       } else {
         const demoId = cardId as CardId;
         setDemoBoard((prev) => ({
@@ -878,6 +1222,28 @@ function StoryboardCanvas() {
             ...prev,
             revisions: {
               ...prev.revisions,
+              [cardId]: { ...existing, brief: rebuilt },
+            },
+          };
+        });
+      } else if (!isCoreDemoCardId(cardId)) {
+        setDemoBoard((prev) => {
+          const card = (prev.branches ?? []).find((c) => c.id === cardId);
+          if (!card) return prev;
+          const isolatedPins = (prev.branchPins ?? []).filter((p) => p.cardId === cardId);
+          const rebuilt = buildCustomCardRevisionBrief(card, isolatedPins);
+          const existing = (prev.branchRevisions ?? {})[cardId] ?? {
+            cardId,
+            brief: '',
+            preview: null,
+            status: 'briefing' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          return {
+            ...prev,
+            branchRevisions: {
+              ...(prev.branchRevisions ?? {}),
               [cardId]: { ...existing, brief: rebuilt },
             },
           };
@@ -922,6 +1288,33 @@ function StoryboardCanvas() {
             ...prev,
             revisions: {
               ...prev.revisions,
+              [cardId]: {
+                ...rev,
+                preview,
+                status: 'previewing',
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      } else if (!isCoreDemoCardId(cardId)) {
+        setDemoBoard((prev) => {
+          const card = (prev.branches ?? []).find((c) => c.id === cardId);
+          if (!card) return prev;
+          const isolatedPins = (prev.branchPins ?? []).filter((p) => p.cardId === cardId);
+          const rev = (prev.branchRevisions ?? {})[cardId] ?? {
+            cardId,
+            brief: buildCustomCardRevisionBrief(card, isolatedPins),
+            preview: null,
+            status: 'idle' as const,
+            acceptedCount: 0,
+            lastUpdatedAt: null,
+          };
+          const preview = generateCustomCardSampleRevision(card, isolatedPins, rev.brief);
+          return {
+            ...prev,
+            branchRevisions: {
+              ...(prev.branchRevisions ?? {}),
               [cardId]: {
                 ...rev,
                 preview,
@@ -987,6 +1380,34 @@ function StoryboardCanvas() {
             },
           };
         });
+      } else if (!isCoreDemoCardId(cardId)) {
+        setDemoBoard((prev) => {
+          const rev = (prev.branchRevisions ?? {})[cardId];
+          if (!rev?.preview) return prev;
+          return {
+            ...prev,
+            branches: (prev.branches ?? []).map((c) =>
+              c.id === cardId
+                ? {
+                    ...c,
+                    title: rev.preview!.title,
+                    body: rev.preview!.body,
+                    updatedAt: Date.now(),
+                  }
+                : c
+            ),
+            branchRevisions: {
+              ...(prev.branchRevisions ?? {}),
+              [cardId]: {
+                ...rev,
+                preview: null,
+                status: 'accepted',
+                acceptedCount: rev.acceptedCount + 1,
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
       } else {
         const demoId = cardId as CardId;
         setDemoBoard((prev) => {
@@ -1040,6 +1461,23 @@ function StoryboardCanvas() {
             },
           };
         });
+      } else if (!isCoreDemoCardId(cardId)) {
+        setDemoBoard((prev) => {
+          const rev = (prev.branchRevisions ?? {})[cardId];
+          if (!rev) return prev;
+          return {
+            ...prev,
+            branchRevisions: {
+              ...(prev.branchRevisions ?? {}),
+              [cardId]: {
+                ...rev,
+                preview: null,
+                status: 'rejected',
+                lastUpdatedAt: Date.now(),
+              },
+            },
+          };
+        });
       } else {
         const demoId = cardId as CardId;
         setDemoBoard((prev) => ({
@@ -1079,6 +1517,7 @@ function StoryboardCanvas() {
           id: card.id,
           type: 'customCard',
           position: card.position,
+          selected: card.id === selectedCardId,
           draggable: true,
           data: {
             card,
@@ -1088,6 +1527,8 @@ function StoryboardCanvas() {
             revisionState: revState,
             imageRuns,
             imageStatus,
+            allowRunImage: true,
+            onSelectCard: setSelectedCardId,
             onAddPin: handleAddCustomPin,
             onTogglePin: handleTogglePin,
             onUpdatePinText: handleUpdatePinText,
@@ -1096,19 +1537,22 @@ function StoryboardCanvas() {
             onSaveCard: handleSaveCustomCard,
             onOpenRevision: handleOpenRevision,
             onRunImage: handleRunCardImage,
-            onOpenSettings: () => setShowSettingsModal(true),
+            onOpenImagePreview: setActiveLightboxImage,
           },
         };
       });
     }
 
-    return CARD_ORDER.filter((id) => demoBoard.cards[id].revealed).map((id) => {
+    const coreNodes: AnyFlowNode[] = CARD_ORDER.filter(
+      (id) => demoBoard.cards[id].revealed
+    ).map((id) => {
       const card = demoBoard.cards[id];
       const cardPins = demoBoard.pins.filter((pin) => pin.cardId === id);
       return {
         id,
         type: 'workflowCard',
         position: card.position,
+        selected: id === selectedCardId,
         draggable: true,
         data: {
           card,
@@ -1116,6 +1560,7 @@ function StoryboardCanvas() {
           openPinId,
           newlyCreatedPinId,
           revisionState: demoBoard.revisions[id],
+          onSelectCard: setSelectedCardId,
           onAddPin: handleAddDemoPin,
           onTogglePin: handleTogglePin,
           onUpdatePinText: handleUpdatePinText,
@@ -1125,14 +1570,59 @@ function StoryboardCanvas() {
         },
       };
     });
+
+    const branchNodes: AnyFlowNode[] = (demoBoard.branches ?? []).map((card) => {
+      const cardPins = (demoBoard.branchPins ?? []).filter((p) => p.cardId === card.id);
+      const revState = (demoBoard.branchRevisions ?? {})[card.id] ?? {
+        cardId: card.id,
+        brief: '',
+        preview: null,
+        status: 'idle' as const,
+        acceptedCount: 0,
+        lastUpdatedAt: null,
+      };
+      return {
+        id: card.id,
+        type: 'customCard',
+        position: card.position,
+        selected: card.id === selectedCardId,
+        draggable: true,
+        data: {
+          card,
+          pins: cardPins,
+          openPinId,
+          newlyCreatedPinId,
+          revisionState: revState,
+          imageRuns: [],
+          imageStatus: DEFAULT_IMAGE_STATUS,
+          allowRunImage: false,
+          onSelectCard: setSelectedCardId,
+          onAddPin: handleAddCustomPin,
+          onTogglePin: handleTogglePin,
+          onUpdatePinText: handleUpdatePinText,
+          onDeletePin: handleDeletePin,
+          onClosePin: handleClosePin,
+          onSaveCard: handleSaveCustomCard,
+          onOpenRevision: handleOpenRevision,
+          onRunImage: handleRunCardImage,
+          onOpenImagePreview: setActiveLightboxImage,
+        },
+      };
+    });
+
+    return [...coreNodes, ...branchNodes];
   }, [
     activeBoard,
     customProject,
     demoBoard.cards,
     demoBoard.pins,
     demoBoard.revisions,
+    demoBoard.branches,
+    demoBoard.branchPins,
+    demoBoard.branchRevisions,
     imageRunsByKey,
     imageStatusByKey,
+    selectedCardId,
     openPinId,
     newlyCreatedPinId,
     handleAddCustomPin,
@@ -1147,7 +1637,38 @@ function StoryboardCanvas() {
   ]);
 
   const edges: Edge[] = useMemo(() => {
-    if (activeBoard === 'project') return [];
+    if (activeBoard === 'project') {
+      if (!customProject) return [];
+      const cardIds = new Set(customProject.cards.map((c) => c.id));
+      return customProject.cards
+        .filter((card) => Boolean(card.parentCardId && cardIds.has(card.parentCardId)))
+        .map((card) => {
+          const runKey = makeRunCompositeKey(customProject.id, card.id);
+          const isActive = Boolean(card.isBranching || imageStatusByKey[runKey]?.isRunning);
+          return {
+            id: `edge-${card.parentCardId}-${card.id}`,
+            source: card.parentCardId!,
+            target: card.id,
+            animated: isActive,
+            label: card.steerPrompt ? truncateEdgeLabel(card.steerPrompt) : undefined,
+            labelStyle: {
+              fill: '#94A3B8',
+              fontSize: 11,
+              fontFamily: 'JetBrains Mono, monospace',
+            },
+            labelBgStyle: { fill: '#0F131C', fillOpacity: 0.92 },
+            labelBgPadding: [6, 3] as [number, number],
+            labelBgBorderRadius: 4,
+            style: { stroke: isActive ? '#38BDF8' : '#475569', strokeWidth: 1.75 },
+            markerEnd: {
+              type: MarkerType.ArrowClosed,
+              color: isActive ? '#38BDF8' : '#64748B',
+              width: 16,
+              height: 16,
+            },
+          };
+        });
+    }
 
     const result: Edge[] = [];
     if (demoBoard.cards['draft-workflow'].revealed) {
@@ -1182,8 +1703,34 @@ function StoryboardCanvas() {
         },
       });
     }
+    const demoBranchList = demoBoard.branches ?? [];
+    for (const branch of demoBranchList) {
+      if (!branch.parentCardId) continue;
+      result.push({
+        id: `edge-${branch.parentCardId}-${branch.id}`,
+        source: branch.parentCardId,
+        target: branch.id,
+        animated: false,
+        label: branch.steerPrompt ? truncateEdgeLabel(branch.steerPrompt) : undefined,
+        labelStyle: {
+          fill: '#94A3B8',
+          fontSize: 11,
+          fontFamily: 'JetBrains Mono, monospace',
+        },
+        labelBgStyle: { fill: '#0F131C', fillOpacity: 0.92 },
+        labelBgPadding: [6, 3] as [number, number],
+        labelBgBorderRadius: 4,
+        style: { stroke: '#475569', strokeWidth: 1.75 },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: '#64748B',
+          width: 16,
+          height: 16,
+        },
+      });
+    }
     return result;
-  }, [activeBoard, demoBoard.cards]);
+  }, [activeBoard, customProject, imageStatusByKey, demoBoard.cards, demoBoard.branches]);
 
   const onNodesChange: OnNodesChange<AnyFlowNode> = useCallback(
     (changes) => {
@@ -1213,7 +1760,7 @@ function StoryboardCanvas() {
       }
 
       setDemoBoard((prev) => {
-        const currentNodes: WorkflowFlowNode[] = CARD_ORDER.filter(
+        const coreNodes: AnyFlowNode[] = CARD_ORDER.filter(
           (id) => prev.cards[id].revealed
         ).map((id) => ({
           id,
@@ -1221,24 +1768,41 @@ function StoryboardCanvas() {
           position: prev.cards[id].position,
           data: {} as WorkflowFlowNode['data'],
         }));
+        const branchNodes: AnyFlowNode[] = (prev.branches ?? []).map((card) => ({
+          id: card.id,
+          type: 'customCard',
+          position: card.position,
+          data: {} as CustomFlowNode['data'],
+        }));
 
-        const updatedNodes = changes.applyTo(currentNodes);
+        const updatedNodes = changes.applyTo([...coreNodes, ...branchNodes]);
+        const posMap = new Map(updatedNodes.map((n) => [n.id, n.position]));
         let changed = false;
         const nextCards = { ...prev.cards };
 
-        for (const node of updatedNodes) {
-          const cardId = node.id as CardId;
-          const oldPos = prev.cards[cardId].position;
-          if (oldPos.x !== node.position.x || oldPos.y !== node.position.y) {
-            nextCards[cardId] = {
-              ...nextCards[cardId],
-              position: { x: node.position.x, y: node.position.y },
+        for (const id of CARD_ORDER) {
+          if (!prev.cards[id].revealed) continue;
+          const nextPos = posMap.get(id);
+          const oldPos = prev.cards[id].position;
+          if (nextPos && (oldPos.x !== nextPos.x || oldPos.y !== nextPos.y)) {
+            nextCards[id] = {
+              ...nextCards[id],
+              position: { x: nextPos.x, y: nextPos.y },
             };
             changed = true;
           }
         }
 
-        return changed ? { ...prev, cards: nextCards } : prev;
+        const nextBranches = (prev.branches ?? []).map((branch) => {
+          const nextPos = posMap.get(branch.id);
+          if (nextPos && (branch.position.x !== nextPos.x || branch.position.y !== nextPos.y)) {
+            changed = true;
+            return { ...branch, position: { x: nextPos.x, y: nextPos.y } };
+          }
+          return branch;
+        });
+
+        return changed ? { ...prev, cards: nextCards, branches: nextBranches } : prev;
       });
     },
     [activeBoard]
@@ -1270,7 +1834,44 @@ function StoryboardCanvas() {
   const totalPins =
     activeBoard === 'project'
       ? customProject?.pins.length ?? 0
-      : demoBoard.pins.length;
+      : demoBoard.pins.length + (demoBoard.branchPins?.length ?? 0);
+
+  const selectedSteerTarget: SelectedSteerTarget | null = useMemo(() => {
+    if (!selectedCardId) return null;
+
+    if (activeBoard === 'project' && customProject) {
+      const card = customProject.cards.find((c) => c.id === selectedCardId);
+      if (!card) return null;
+      const runKey = makeRunCompositeKey(customProject.id, card.id);
+      const hasImage = (imageRunsByKey[runKey]?.length ?? 0) > 0;
+      return {
+        id: card.id,
+        title: card.title,
+        hasImage,
+        isDemo: false,
+      };
+    }
+
+    if (isCoreDemoCardId(selectedCardId)) {
+      const card = demoBoard.cards[selectedCardId];
+      if (!card?.revealed) return null;
+      return {
+        id: card.id,
+        title: card.title,
+        hasImage: false,
+        isDemo: true,
+      };
+    }
+
+    const branchCard = (demoBoard.branches ?? []).find((b) => b.id === selectedCardId);
+    if (!branchCard) return null;
+    return {
+      id: branchCard.id,
+      title: branchCard.title,
+      hasImage: false,
+      isDemo: true,
+    };
+  }, [selectedCardId, activeBoard, customProject, imageRunsByKey, demoBoard.cards, demoBoard.branches]);
 
   const activeRevisionTarget = useMemo(() => {
     if (!activeRevisionCardId) return null;
@@ -1301,6 +1902,32 @@ function StoryboardCanvas() {
       };
     }
 
+    if (!isCoreDemoCardId(activeRevisionCardId)) {
+      const branchCard = (demoBoard.branches ?? []).find((c) => c.id === activeRevisionCardId);
+      if (!branchCard) return null;
+      const rev = (demoBoard.branchRevisions ?? {})[branchCard.id] ?? {
+        cardId: branchCard.id,
+        brief: '',
+        preview: null,
+        status: 'idle' as const,
+        acceptedCount: 0,
+        lastUpdatedAt: null,
+      };
+      return {
+        isCustom: true,
+        cardId: branchCard.id,
+        cardOrder: branchCard.order,
+        cardTitle: branchCard.title,
+        originalDemoContent: null,
+        previewDemoContent: null,
+        originalCustomContent: { title: branchCard.title, body: branchCard.body },
+        previewCustomContent: rev.preview,
+        pinCount: (demoBoard.branchPins ?? []).filter((p) => p.cardId === branchCard.id).length,
+        brief: rev.brief,
+        revisionStatus: rev.status,
+      };
+    }
+
     const demoId = activeRevisionCardId as CardId;
     const card = demoBoard.cards[demoId];
     if (!card) return null;
@@ -1325,6 +1952,11 @@ function StoryboardCanvas() {
       ? customProject?.viewport ?? { x: 48, y: 48, zoom: 1 }
       : demoBoard.viewport ?? { x: 48, y: 48, zoom: 0.95 };
 
+  const handlePaneClick = useCallback(() => {
+    handleClosePin();
+    setSelectedCardId(null);
+  }, [handleClosePin]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0E14] text-slate-100 overflow-hidden">
       <TopBar
@@ -1334,11 +1966,9 @@ function StoryboardCanvas() {
         demoState={demoBoard.demoState}
         activeStepLabel={activeStepLabel}
         totalPins={totalPins}
-        hasApiKey={apiKey.trim().length > 0}
         onSwitchBoard={handleSwitchBoard}
         onOpenNewProject={() => setShowNewProjectModal(true)}
         onOpenAddCard={() => setShowAddCardModal(true)}
-        onOpenSettings={() => setShowSettingsModal(true)}
         onRunDemo={handleRunDemo}
         onResetDemo={handleResetDemo}
       />
@@ -1349,7 +1979,8 @@ function StoryboardCanvas() {
           edges={edges}
           nodeTypes={nodeTypes}
           onNodesChange={onNodesChange}
-          onPaneClick={handleClosePin}
+          onNodeClick={(_event, node) => setSelectedCardId(node.id)}
+          onPaneClick={handlePaneClick}
           onMoveEnd={handleMoveEnd}
           defaultViewport={initialViewport}
           fitView={!initialHasViewportRef.current && nodes.length > 0}
@@ -1430,15 +2061,16 @@ function StoryboardCanvas() {
         )}
       </main>
 
-      {showSettingsModal && (
-        <SettingsModal
-          currentKey={apiKey}
-          isRemembered={isKeyRemembered}
-          onSaveKey={handleSaveApiKey}
-          onClearKey={handleClearApiKey}
-          onClose={() => setShowSettingsModal(false)}
-        />
-      )}
+      <BottomPromptBar
+        activeBoard={activeBoard}
+        hasCardsOnBoard={nodes.length > 0}
+        selectedTarget={selectedSteerTarget}
+        isSubmitting={isSteering}
+        errorMessage={steerError}
+        onClearError={() => setSteerError(null)}
+        onClearSelection={() => setSelectedCardId(null)}
+        onSubmitSteer={handleSteerSelectedCard}
+      />
 
       {showNewProjectModal && (
         <NewProjectModal
@@ -1475,6 +2107,13 @@ function StoryboardCanvas() {
           onAcceptRevision={handleAcceptRevision}
           onRejectRevision={handleRejectRevision}
           onClose={() => setActiveRevisionCardId(null)}
+        />
+      )}
+
+      {activeLightboxImage && (
+        <ImageLightboxModal
+          preview={activeLightboxImage}
+          onClose={() => setActiveLightboxImage(null)}
         />
       )}
     </div>
