@@ -17,6 +17,7 @@ import { Plus } from 'lucide-react';
 import { CustomCardNode, CustomFlowNode } from './components/CustomCardNode';
 import { AddCardModal, NewProjectModal } from './components/ProjectModals';
 import { RevisionModal } from './components/RevisionModal';
+import { SettingsModal } from './components/SettingsModal';
 import { TopBar } from './components/TopBar';
 import { WorkflowCardNode, WorkflowFlowNode } from './components/WorkflowCardNode';
 import {
@@ -32,11 +33,25 @@ import {
   BoardMode,
   BoardState,
   CardId,
+  CardImageRunView,
+  CardImageStatus,
   CustomCard,
   CustomPinNote,
   CustomProjectState,
+  ImageRunRecord,
   PinNote,
 } from './types/storyboard';
+import {
+  clearRememberedApiKey,
+  loadRememberedApiKey,
+  saveApiKeyPreference,
+} from './utils/apiKeyStorage';
+import {
+  buildCardImagePrompt,
+  generateGeminiCardImage,
+  getExtensionForMimeType,
+} from './utils/geminiImage';
+import { getProjectImageRuns, saveImageRun } from './utils/imageDb';
 import {
   clearBoardState,
   loadActiveBoardMode,
@@ -54,6 +69,41 @@ const nodeTypes: NodeTypes = {
   customCard: CustomCardNode,
 };
 
+const DEFAULT_IMAGE_STATUS: CardImageStatus = {
+  isRunning: false,
+  error: null,
+  missingKey: false,
+  storageWarning: null,
+};
+
+function makeRunCompositeKey(projectId: string, cardId: string): string {
+  return `${projectId}:${cardId}`;
+}
+
+function recordToRunView(
+  record: ImageRunRecord,
+  savedToDb: boolean,
+  trackUrl: (url: string) => void
+): CardImageRunView {
+  return {
+    id: record.id,
+    projectId: record.projectId,
+    cardId: record.cardId,
+    createdAt: record.createdAt,
+    cardTitleSnapshot: record.cardTitleSnapshot,
+    savedToDb,
+    images: record.images.map((img) => {
+      const objectUrl = URL.createObjectURL(img.blob);
+      trackUrl(objectUrl);
+      return {
+        mimeType: img.mimeType,
+        objectUrl,
+        extension: getExtensionForMimeType(img.mimeType),
+      };
+    }),
+  };
+}
+
 function StoryboardCanvas() {
   const { fitView, setViewport, screenToFlowPosition } = useReactFlow();
 
@@ -65,11 +115,23 @@ function StoryboardCanvas() {
     loadActiveBoardMode(loadCustomProjectState() !== null)
   );
 
+  // In-memory Gemini API key (only persisted to dedicated localStorage key if user opts in)
+  const initialKeyStateRef = useRef(loadRememberedApiKey());
+  const [apiKey, setApiKey] = useState<string>(initialKeyStateRef.current.key);
+  const [isKeyRemembered, setIsKeyRemembered] = useState<boolean>(
+    initialKeyStateRef.current.remembered
+  );
+
+  // Per-(projectId:cardId) image runs & status
+  const [imageRunsByKey, setImageRunsByKey] = useState<Record<string, CardImageRunView[]>>({});
+  const [imageStatusByKey, setImageStatusByKey] = useState<Record<string, CardImageStatus>>({});
+
   const [openPinId, setOpenPinId] = useState<string | null>(null);
   const [newlyCreatedPinId, setNewlyCreatedPinId] = useState<string | null>(null);
   const [activeRevisionCardId, setActiveRevisionCardId] = useState<string | null>(null);
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
   const [showAddCardModal, setShowAddCardModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
   const initialHasViewportRef = useRef<boolean>(
@@ -83,10 +145,16 @@ function StoryboardCanvas() {
   const latestDemoRef = useRef<BoardState>(demoBoard);
   const latestProjectRef = useRef<CustomProjectState | null>(customProject);
   const latestActiveBoardRef = useRef<BoardMode>(activeBoard);
+  const pendingImageRunsRef = useRef<Set<string>>(new Set());
+  const objectUrlsRef = useRef<Set<string>>(new Set());
 
   latestDemoRef.current = demoBoard;
   latestProjectRef.current = customProject;
   latestActiveBoardRef.current = activeBoard;
+
+  const trackObjectUrl = useCallback((url: string) => {
+    objectUrlsRef.current.add(url);
+  }, []);
 
   const clearDemoTimers = useCallback(() => {
     demoTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -106,8 +174,49 @@ function StoryboardCanvas() {
       if (saveDemoTimerRef.current !== null) window.clearTimeout(saveDemoTimerRef.current);
       if (saveProjectTimerRef.current !== null) window.clearTimeout(saveProjectTimerRef.current);
       flushState();
+      objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      objectUrlsRef.current.clear();
     };
   }, [clearDemoTimers]);
+
+  // Load saved IndexedDB image runs for the active custom project on mount / project switch
+  useEffect(() => {
+    const projectId = customProject?.id;
+    if (!projectId) return;
+
+    let cancelled = false;
+    getProjectImageRuns(projectId)
+      .then((records) => {
+        if (cancelled || latestProjectRef.current?.id !== projectId) return;
+
+        const grouped: Record<string, CardImageRunView[]> = {};
+        for (const rec of records) {
+          const key = makeRunCompositeKey(rec.projectId, rec.cardId);
+          const view = recordToRunView(rec, true, trackObjectUrl);
+          if (!grouped[key]) grouped[key] = [];
+          grouped[key].push(view);
+        }
+
+        // Preserve any unsaved in-memory runs for this project if already present
+        setImageRunsByKey((prev) => {
+          const next = { ...prev };
+          for (const [key, loadedRuns] of Object.entries(grouped)) {
+            const existingUnsaved = (prev[key] ?? []).filter((r) => !r.savedToDb);
+            const merged = [...existingUnsaved, ...loadedRuns];
+            merged.sort((a, b) => b.createdAt - a.createdAt);
+            next[key] = merged;
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // Existing projects without IndexedDB or blocked storage still open normally
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [customProject?.id, trackObjectUrl]);
 
   // Persist demo board separately
   useEffect(() => {
@@ -133,6 +242,32 @@ function StoryboardCanvas() {
   useEffect(() => {
     saveActiveBoardMode(activeBoard);
   }, [activeBoard]);
+
+  const handleSaveApiKey = useCallback((key: string, remember: boolean) => {
+    const trimmed = key.trim();
+    const result = saveApiKeyPreference(trimmed, remember);
+    setApiKey(trimmed);
+    setIsKeyRemembered(result.persisted);
+    // Clear any missing-key error on custom cards once a key is supplied
+    if (trimmed) {
+      setImageStatusByKey((prev) => {
+        const next: Record<string, CardImageStatus> = {};
+        for (const [k, status] of Object.entries(prev)) {
+          next[k] = status.missingKey
+            ? { ...status, error: null, missingKey: false }
+            : status;
+        }
+        return next;
+      });
+    }
+    return result;
+  }, []);
+
+  const handleClearApiKey = useCallback(() => {
+    clearRememberedApiKey();
+    setApiKey('');
+    setIsKeyRemembered(false);
+  }, []);
 
   const applyViewportForBoard = useCallback(
     (mode: BoardMode, targetProject: CustomProjectState | null, targetDemo: BoardState) => {
@@ -194,14 +329,14 @@ function StoryboardCanvas() {
 
       const count = customProject.cards.length;
       const container = canvasContainerRef.current;
-      let position = { x: 100 + (count % 3) * 390, y: 110 + Math.floor(count / 3) * 260 };
+      let position = { x: 100 + (count % 3) * 400, y: 110 + Math.floor(count / 3) * 280 };
 
       if (container) {
         const rect = container.getBoundingClientRect();
         const colOffset = (count % 3) - 1;
         const rowOffset = Math.floor(count / 3) % 2;
-        const screenX = rect.left + rect.width * 0.5 - 178 + colOffset * 48;
-        const screenY = rect.top + rect.height * 0.36 - 80 + rowOffset * 44;
+        const screenX = rect.left + rect.width * 0.5 - 184 + colOffset * 48;
+        const screenY = rect.top + rect.height * 0.34 - 80 + rowOffset * 44;
         const flowPos = screenToFlowPosition({ x: screenX, y: screenY });
         position = {
           x: Math.round(flowPos.x),
@@ -255,6 +390,129 @@ function StoryboardCanvas() {
       };
     });
   }, []);
+
+  // Real Gemini 3.1 Flash Lite Image generation per custom card (never runs on load/edit/save/reload)
+  const handleRunCardImage = useCallback(
+    async (cardId: string) => {
+      const project = latestProjectRef.current;
+      if (!project) return;
+
+      const card = project.cards.find((c) => c.id === cardId);
+      if (!card) return;
+
+      const targetProjectId = project.id;
+      const targetCardId = card.id;
+      const runKey = makeRunCompositeKey(targetProjectId, targetCardId);
+
+      // Guard against repeat clicks while a run on this card is pending
+      if (pendingImageRunsRef.current.has(runKey)) {
+        return;
+      }
+
+      const keySnapshot = apiKey.trim();
+      if (!keySnapshot) {
+        setImageStatusByKey((prev) => ({
+          ...prev,
+          [runKey]: {
+            isRunning: false,
+            error: 'No Gemini API key set.',
+            missingKey: true,
+            storageWarning: prev[runKey]?.storageWarning ?? null,
+          },
+        }));
+        return;
+      }
+
+      // Snapshot ONLY this card's saved title, body, and non-empty pins
+      const isolatedPins = project.pins.filter((p) => p.cardId === targetCardId);
+      const promptSnapshot = buildCardImagePrompt(card, isolatedPins);
+      const cardTitleSnapshot = card.title;
+      const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      pendingImageRunsRef.current.add(runKey);
+      setImageStatusByKey((prev) => ({
+        ...prev,
+        [runKey]: {
+          isRunning: true,
+          error: null,
+          missingKey: false,
+          storageWarning: null,
+        },
+      }));
+
+      try {
+        const images = await generateGeminiCardImage(promptSnapshot, keySnapshot);
+
+        const record: ImageRunRecord = {
+          id: runId,
+          projectId: targetProjectId,
+          cardId: targetCardId,
+          createdAt: Date.now(),
+          promptSnapshot,
+          cardTitleSnapshot,
+          images,
+        };
+
+        let savedToDb = true;
+        let storageWarning: string | null = null;
+        try {
+          await saveImageRun(record);
+        } catch {
+          savedToDb = false;
+          storageWarning =
+            'Local image storage failed. Your previous runs were kept, and you can download this new image now, but it was not saved.';
+        }
+
+        // Key result strictly to original project & card; never attach if project was replaced
+        const currentProj = latestProjectRef.current;
+        const cardStillExists =
+          currentProj?.id === targetProjectId &&
+          currentProj.cards.some((c) => c.id === targetCardId);
+
+        if (cardStillExists) {
+          const runView = recordToRunView(record, savedToDb, trackObjectUrl);
+          setImageRunsByKey((prev) => ({
+            ...prev,
+            [runKey]: [runView, ...(prev[runKey] ?? [])],
+          }));
+          setImageStatusByKey((prev) => ({
+            ...prev,
+            [runKey]: {
+              isRunning: false,
+              error: null,
+              missingKey: false,
+              storageWarning,
+            },
+          }));
+        } else {
+          setImageStatusByKey((prev) => ({
+            ...prev,
+            [runKey]: {
+              ...DEFAULT_IMAGE_STATUS,
+            },
+          }));
+        }
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Image generation failed. Check your connection and try again.';
+        const rejectedKey = message.toLowerCase().includes('settings');
+        setImageStatusByKey((prev) => ({
+          ...prev,
+          [runKey]: {
+            isRunning: false,
+            error: message,
+            missingKey: rejectedKey,
+            storageWarning: prev[runKey]?.storageWarning ?? null,
+          },
+        }));
+      } finally {
+        pendingImageRunsRef.current.delete(runKey);
+      }
+    },
+    [apiKey, trackObjectUrl]
+  );
 
   // Demo run controls (isolated from customProject)
   const handleRunDemo = useCallback(() => {
@@ -813,6 +1071,10 @@ function StoryboardCanvas() {
           acceptedCount: 0,
           lastUpdatedAt: null,
         };
+        const runKey = makeRunCompositeKey(customProject.id, card.id);
+        const imageRuns = imageRunsByKey[runKey] ?? [];
+        const imageStatus = imageStatusByKey[runKey] ?? DEFAULT_IMAGE_STATUS;
+
         return {
           id: card.id,
           type: 'customCard',
@@ -824,6 +1086,8 @@ function StoryboardCanvas() {
             openPinId,
             newlyCreatedPinId,
             revisionState: revState,
+            imageRuns,
+            imageStatus,
             onAddPin: handleAddCustomPin,
             onTogglePin: handleTogglePin,
             onUpdatePinText: handleUpdatePinText,
@@ -831,6 +1095,8 @@ function StoryboardCanvas() {
             onClosePin: handleClosePin,
             onSaveCard: handleSaveCustomCard,
             onOpenRevision: handleOpenRevision,
+            onRunImage: handleRunCardImage,
+            onOpenSettings: () => setShowSettingsModal(true),
           },
         };
       });
@@ -865,6 +1131,8 @@ function StoryboardCanvas() {
     demoBoard.cards,
     demoBoard.pins,
     demoBoard.revisions,
+    imageRunsByKey,
+    imageStatusByKey,
     openPinId,
     newlyCreatedPinId,
     handleAddCustomPin,
@@ -875,6 +1143,7 @@ function StoryboardCanvas() {
     handleClosePin,
     handleSaveCustomCard,
     handleOpenRevision,
+    handleRunCardImage,
   ]);
 
   const edges: Edge[] = useMemo(() => {
@@ -1003,7 +1272,6 @@ function StoryboardCanvas() {
       ? customProject?.pins.length ?? 0
       : demoBoard.pins.length;
 
-  // Resolve active revision modal target cleanly for either demo or custom board
   const activeRevisionTarget = useMemo(() => {
     if (!activeRevisionCardId) return null;
 
@@ -1066,9 +1334,11 @@ function StoryboardCanvas() {
         demoState={demoBoard.demoState}
         activeStepLabel={activeStepLabel}
         totalPins={totalPins}
+        hasApiKey={apiKey.trim().length > 0}
         onSwitchBoard={handleSwitchBoard}
         onOpenNewProject={() => setShowNewProjectModal(true)}
         onOpenAddCard={() => setShowAddCardModal(true)}
+        onOpenSettings={() => setShowSettingsModal(true)}
         onRunDemo={handleRunDemo}
         onResetDemo={handleResetDemo}
       />
@@ -1144,8 +1414,8 @@ function StoryboardCanvas() {
                 </p>
               )}
               <p className="text-xs text-slate-400 mt-3 leading-relaxed">
-                This board is empty. Add cards with titles and multiline bodies, then pin notes and
-                propose revisions on any card.
+                This board is empty. Add cards with titles and multiline bodies, then pin notes,
+                generate 2D concept images, or propose revisions on any card.
               </p>
               <button
                 type="button"
@@ -1159,6 +1429,16 @@ function StoryboardCanvas() {
           </div>
         )}
       </main>
+
+      {showSettingsModal && (
+        <SettingsModal
+          currentKey={apiKey}
+          isRemembered={isKeyRemembered}
+          onSaveKey={handleSaveApiKey}
+          onClearKey={handleClearApiKey}
+          onClose={() => setShowSettingsModal(false)}
+        />
+      )}
 
       {showNewProjectModal && (
         <NewProjectModal

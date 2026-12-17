@@ -111,3 +111,41 @@ export interface CustomProjectState {
   viewport: BoardViewport | null;
   createdAt: number;
 }
+
+export interface StoredImageBlob {
+  mimeType: string;
+  blob: Blob;
+}
+
+export interface ImageRunRecord {
+  id: string;
+  projectId: string;
+  cardId: string;
+  createdAt: number;
+  promptSnapshot: string;
+  cardTitleSnapshot: string;
+  images: StoredImageBlob[];
+}
+
+export interface DisplayImageItem {
+  mimeType: string;
+  objectUrl: string;
+  extension: string;
+}
+
+export interface CardImageRunView {
+  id: string;
+  projectId: string;
+  cardId: string;
+  createdAt: number;
+  cardTitleSnapshot: string;
+  images: DisplayImageItem[];
+  savedToDb: boolean;
+}
+
+export interface CardImageStatus {
+  isRunning: boolean;
+  error: string | null;
+  missingKey: boolean;
+  storageWarning: string | null;
+}
